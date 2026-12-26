@@ -1,0 +1,21 @@
+# Generic Caddyfile for a plain VPS (stock caddy:2-alpine, HTTP-01) or for Caddy installed on the host.
+#
+#   * In the compose "http01" profile the upstream is  relay:8080  (as below).
+#   * With Caddy running on the host itself (bare metal), start the relay with
+#         relay -http-addr 127.0.0.1:8080 -trust-proxy ...
+#     and change the upstream below to  127.0.0.1:8080 . Bound to loopback, the HTTP edge can not
+#     be reached except through Caddy.
+#
+# HTTP-01 can not issue wildcard certificates, so list every tunnel name you will use
+# (each gets its own certificate on first request). Point their DNS (or one *.example.org
+# wildcard A record) at this server.
+demo.{$DOMAIN}, app.{$DOMAIN}, www.{$DOMAIN} {
+	reverse_proxy relay:8080 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
+
+# A wildcard needs DNS-01 and a Caddy build with your DNS provider's plugin: use the compose
+# profile "cloudflare" (Caddyfile.cloudflare) or "wildcard" (DuckDNS, Caddyfile.duckdns) instead.

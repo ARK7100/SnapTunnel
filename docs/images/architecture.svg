@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1300 480" width="1300" height="480" role="img" aria-labelledby="t d">
+  <title id="t">Snap Tunnel architecture</title>
+  <desc id="d">The Snap Tunnel client on your PC dials out to a self-hosted relay over an encrypted TLS 1.3 control channel on port 9000. On the relay server, Caddy serves wildcard HTTPS with a DuckDNS certificate and forwards visitors from the public browser to the relay over loopback. The relay sends each request back through the channel to the client, which forwards it to your local app.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9" fill="none" stroke="#8b97a8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M1 1L9 5L1 9" fill="none" stroke="#35d0e6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .sans{font-family:"Segoe UI","Segoe UI Variable Text",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+      .mono{font-family:"Cascadia Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+      .h{font-size:18px;font-weight:600;fill:#f3f6fa}
+      .s{font-size:14px;fill:#a7b2c1}
+      .g{font-size:14px;fill:#8b97a8}
+      .l{font-size:14px;fill:#c5ceda}
+      .box{fill:#161b22;stroke:#3a4553;stroke-width:1.5}
+      .grp{fill:#0f141a;stroke:#2f3b4a;stroke-width:1.5;stroke-dasharray:6 6}
+      .ln{stroke:#8b97a8;stroke-width:2;fill:none}
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1298" height="478" rx="18" fill="#0b0f14" stroke="#263140" stroke-width="2"/>
+
+  <text x="40" y="52" class="sans" font-size="22" font-weight="600" fill="#f3f6fa">How a request reaches your PC</text>
+  <text x="40" y="80" class="sans" font-size="15" fill="#97a3b3">One outbound, encrypted connection from your PC. Visitors reach it through a relay you host yourself.</text>
+
+  <!-- Your PC -->
+  <rect x="32" y="108" width="240" height="316" rx="14" class="grp"/>
+  <text x="52" y="138" class="sans g">Your PC · behind NAT</text>
+
+  <rect x="52" y="164" width="200" height="88" rx="10" fill="#10232a" stroke="#35d0e6" stroke-width="2"/>
+  <text x="152" y="200" text-anchor="middle" class="sans h">Snap Tunnel client</text>
+  <text x="152" y="228" text-anchor="middle" class="mono s">Control Panel :4040</text>
+
+  <line x1="152" y1="258" x2="152" y2="306" class="ln" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <rect x="52" y="312" width="200" height="88" rx="10" class="box"/>
+  <text x="152" y="346" text-anchor="middle" class="sans h">Your app</text>
+  <text x="152" y="370" text-anchor="middle" class="mono s">localhost:3000,</text>
+  <text x="152" y="389" text-anchor="middle" class="sans s">a folder or a file</text>
+
+  <!-- Relay server -->
+  <rect x="492" y="108" width="540" height="176" rx="14" class="grp"/>
+  <text x="512" y="138" class="sans g">Relay server · Docker, Azure or any Linux VPS</text>
+
+  <rect x="512" y="164" width="180" height="88" rx="10" class="box"/>
+  <text x="602" y="198" text-anchor="middle" class="sans h">Self-hosted relay</text>
+  <text x="602" y="222" text-anchor="middle" class="mono s">:9000 control</text>
+  <text x="602" y="242" text-anchor="middle" class="mono s">:8080 HTTP edge</text>
+
+  <line x1="698" y1="208" x2="826" y2="208" class="ln" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="762" y="196" text-anchor="middle" class="sans l">HTTP</text>
+  <text x="762" y="232" text-anchor="middle" class="mono g">loopback</text>
+
+  <rect x="832" y="164" width="180" height="88" rx="10" class="box"/>
+  <text x="922" y="198" text-anchor="middle" class="sans h">Caddy</text>
+  <text x="922" y="222" text-anchor="middle" class="sans s">wildcard HTTPS</text>
+  <text x="922" y="242" text-anchor="middle" class="mono s">port 443</text>
+
+  <!-- Encrypted control channel -->
+  <line x1="258" y1="208" x2="506" y2="208" stroke="#35d0e6" stroke-width="3" marker-start="url(#ac)" marker-end="url(#ac)"/>
+  <text x="382" y="190" text-anchor="middle" class="sans" font-size="15" font-weight="600" fill="#7ee4f3">Encrypted control channel</text>
+  <text x="382" y="234" text-anchor="middle" class="mono l">TLS 1.3 · port 9000</text>
+  <text x="382" y="256" text-anchor="middle" class="mono l">pinned cert + token</text>
+  <text x="382" y="280" text-anchor="middle" class="sans g">dialled out by the client</text>
+
+  <!-- DuckDNS -->
+  <line x1="922" y1="258" x2="922" y2="322" class="ln" stroke-dasharray="5 5" marker-start="url(#a)"/>
+  <text x="934" y="306" class="sans g">DNS-01 certificate</text>
+  <rect x="812" y="328" width="220" height="72" rx="10" class="box"/>
+  <text x="922" y="358" text-anchor="middle" class="sans h">DuckDNS</text>
+  <text x="922" y="382" text-anchor="middle" class="mono s">*.yourname.duckdns.org</text>
+
+  <!-- Public browser -->
+  <line x1="1018" y1="208" x2="1094" y2="208" class="ln" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="1066" y="196" text-anchor="middle" class="sans l">HTTPS</text>
+  <text x="1066" y="232" text-anchor="middle" class="sans g">internet</text>
+
+  <rect x="1100" y="164" width="176" height="88" rx="10" class="box"/>
+  <text x="1188" y="198" text-anchor="middle" class="sans h">Public browser</text>
+  <text x="1188" y="222" text-anchor="middle" class="mono s">https://name.</text>
+  <text x="1188" y="242" text-anchor="middle" class="mono s">yourdomain</text>
+
+  <text x="40" y="456" class="sans g">Your PC only dials out, so it works behind home NAT with no router changes. Port 8080 stays on loopback behind Caddy.</text>
+</svg>

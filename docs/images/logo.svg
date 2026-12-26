@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Snap Tunnel logo">
+  <title>Snap Tunnel</title>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#0b0f14" stroke="#2a3542" stroke-width="2"/>
+  <g fill="none" stroke="#35d0e6" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M28 98V62a36 36 0 0 1 72 0v36"/>
+    <path d="M50 98V68a14 14 0 0 1 28 0v30" opacity=".55"/>
+  </g>
+</svg>

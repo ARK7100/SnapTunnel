@@ -1,0 +1,58 @@
+{
+  "RT_GROUP_ICON": {
+    "APP": {
+      "0000": "../app.ico"
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {
+          "name": "ARK7100.SnapTunnel",
+          "version": "1.0.0.0"
+        },
+        "description": "Snap Tunnel",
+        "minimum-os": "win7",
+        "execution-level": "as invoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "dpi-awareness": "system",
+        "disable-theming": false,
+        "disable-window-filtering": false,
+        "high-resolution-scrolling-aware": false,
+        "ultra-high-resolution-scrolling-aware": false,
+        "long-path-aware": false,
+        "printer-driver-isolation": false,
+        "gdi-scaling": false,
+        "segment-heap": false,
+        "use-common-controls-v6": false
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "1.0.0.0",
+          "product_version": "1.0.0.0"
+        },
+        "info": {
+          "0409": {
+            "Comments": "",
+            "CompanyName": "ARK7100",
+            "FileDescription": "Snap Tunnel",
+            "FileVersion": "1.0.0",
+            "InternalName": "snaptunnel",
+            "LegalCopyright": "Copyright (c) 2026 ARK7100. MIT License.",
+            "LegalTrademarks": "",
+            "OriginalFilename": "snaptunnel-windows-amd64.exe",
+            "PrivateBuild": "",
+            "ProductName": "Snap Tunnel",
+            "ProductVersion": "1.0.0",
+            "SpecialBuild": ""
+          }
+        }
+      }
+    }
+  }
+}

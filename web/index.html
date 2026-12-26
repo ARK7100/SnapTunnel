@@ -1,0 +1,1910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Snap Tunnel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0d10'/%3E%3Cpath d='M6 24v-8a10 10 0 0 1 20 0v8' fill='none' stroke='%2335d0e6' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M12 24v-6a4 4 0 0 1 8 0v6' fill='none' stroke='%2335d0e6' stroke-width='3' stroke-linecap='round' opacity='.55'/%3E%3C/svg%3E">
+<!--
+  Snap Tunnel control panel — single self-contained file (embedded via //go:embed in web/embed.go).
+  No external resources: fonts, icons and charts are all system fonts / inline SVG.
+
+  Backend contract (cmd/client/main.go + cmd/client/inspector.go):
+    GET  /api/status        -> Status {state,connected,publicUrl,mode,subdomain,relayAddr,localPort,
+                               uptimeSeconds,uptime,rttMs,pingSeq,activeStreams,rxBytes,txBytes,reconnects,lastError,
+                               localRelay?,defaultRelay?}
+    POST /api/tunnel/start  {localPort,subdomain,relayAddr,mode,token?,certFP?,rememberRelay?} -> Status | {error,status?}
+  GET|DELETE /api/saved-relay -> {saved,relayAddr?,publicDomain?,publicScheme?,hasToken,certFPPrefix?} (never the token)
+    POST /api/tunnel/stop   -> Status
+    GET  /api/events        SSE: unnamed events, data = Entry JSON, SSE id = Entry.id (ring replay via Last-Event-ID / ?lastEventId=)
+    POST /api/replay        {method,path,query,headers{K:[v]},body,localPort?} -> Entry | {error}
+-->
+<style>
+/* ============================================================
+   Design: instrument panel for a network tool, built for a dark room and a projector.
+   Cool ink neutrals, one signal-cyan accent, status colors only for meaning.
+   Signature: the route line (localhost ── ● ──▸ public URL).
+   ============================================================ */
+:root{
+  --bg:#080a0d;
+  --surface:#10141a;
+  --surface-2:#161b22;
+  --surface-3:#1e242d;
+  --hover:#1a2029;
+  --inset:#0a0d11;
+  --border:rgba(220,232,245,.12);
+  --border-2:rgba(220,232,245,.2);
+  --border-3:rgba(220,232,245,.34);
+  --text:#f3f6fa;
+  --text-2:#c5ceda;
+  --text-3:#97a3b3;
+  --text-4:#97a3b3;
+  --accent:#35d0e6;
+  --accent-2:#7ee4f3;
+  --accent-bg:rgba(53,208,230,.12);
+  --accent-bd:rgba(53,208,230,.55);
+  --on-accent:#021419;
+  --green:#4fd88f;  --green-bg:rgba(79,216,143,.1);  --green-bd:rgba(79,216,143,.4);
+  --yellow:#f2c14e; --yellow-bg:rgba(242,193,78,.1); --yellow-bd:rgba(242,193,78,.42);
+  --red:#ff6b6b;    --red-bg:rgba(255,107,107,.1);   --red-bd:rgba(255,107,107,.46);
+  --blue:#8ab4ff;   --blue-bg:rgba(138,180,255,.1);  --blue-bd:rgba(138,180,255,.4);
+  --sans:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:"Cascadia Mono","Cascadia Code",ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+html{height:100%}
+body{min-height:100%;background:var(--bg);color:var(--text);font:400 14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;display:flex;flex-direction:column}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+a{color:inherit}
+::selection{background:rgba(53,208,230,.32)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+::-webkit-scrollbar{width:12px;height:12px}
+::-webkit-scrollbar-thumb{background:#2c3440;border-radius:8px;border:3px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:#3e4857;background-clip:content-box;border:3px solid transparent}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+.mono{font-family:var(--mono)}
+.muted{color:var(--text-3)}
+.grow{flex:1 1 auto}
+.ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.ic-lg{width:18px;height:18px}
+.spin{animation:spin .75s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:4px;border:1px solid var(--border-2);border-bottom-width:2px;background:var(--surface-2);font:500 12px/1 var(--mono);color:var(--text-2)}
+
+/* ================= Buttons & inputs ================= */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border-2);background:var(--surface-3);color:var(--text);font:500 13px/1 var(--sans);white-space:nowrap;transition:background-color .12s var(--ease),border-color .12s var(--ease),color .12s var(--ease),transform .12s var(--ease);user-select:none}
+.btn:hover:not(:disabled){background:#27303b;border-color:var(--border-3)}
+.btn:active:not(:disabled){transform:scale(.98)}
+.btn:disabled{color:var(--text-3);cursor:not-allowed}
+.btn-sm{height:30px;padding:0 12px}
+.btn-xs{height:26px;padding:0 8px;font-size:12px;gap:4px;border-radius:6px}
+.btn-xs .ic{width:14px;height:14px}
+.btn-primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent);font-weight:600}
+.btn-primary:hover:not(:disabled){background:var(--accent-2);border-color:var(--accent-2)}
+.btn-accent{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
+.btn-accent:hover:not(:disabled){background:var(--accent-2);border-color:var(--accent-2)}
+.btn-accent:disabled{background:var(--surface-3);border-color:var(--border-2)}
+.btn-danger{background:var(--red-bg);color:#ffb3b3;border-color:var(--red-bd);font-weight:600}
+.btn-danger:hover:not(:disabled){background:rgba(255,107,107,.2);border-color:var(--red)}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--text-2)}
+.btn-ghost:hover:not(:disabled){background:var(--hover);border-color:var(--border-2);color:var(--text)}
+.btn.on{color:var(--accent-2);border-color:var(--accent-bd);background:var(--accent-bg)}
+.icon-btn{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--text-3);transition:background-color .12s var(--ease),border-color .12s var(--ease),color .12s var(--ease)}
+.icon-btn:hover{color:var(--text);background:var(--hover);border-color:var(--border-2)}
+.inp{width:100%;height:40px;background:var(--inset);border:1px solid var(--border-3);border-radius:8px;padding:0 12px;font:400 15px/1.2 var(--mono);color:var(--text);outline:none;transition:border-color .12s var(--ease),background-color .12s var(--ease)}
+.inp::placeholder{color:var(--text-3);opacity:.75}
+.inp:hover{border-color:var(--text-3)}
+.inp:focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.inp:disabled{color:var(--text-2);background:var(--surface);border-color:var(--border-2);cursor:not-allowed}
+.inp.invalid{border-color:var(--red);box-shadow:0 0 0 1px var(--red)}
+textarea.inp{height:auto;min-height:72px;padding:8px 12px;resize:vertical;line-height:1.6;font-size:13px;tab-size:2}
+.seg{display:inline-flex;padding:4px;gap:4px;border-radius:8px;border:1px solid var(--border-3);background:var(--inset)}
+.seg button{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border:0;border-radius:4px;background:transparent;color:var(--text-2);font:500 13px/1 var(--sans);white-space:nowrap;transition:color .12s var(--ease),background-color .12s var(--ease)}
+.seg button small{font:500 11px/1 var(--mono);color:var(--text-3)}
+.seg button:hover:not(:disabled){color:var(--text);background:var(--hover)}
+.seg button.on{background:var(--accent-bg);color:var(--accent-2);box-shadow:inset 0 0 0 1px var(--accent-bd)}
+.seg button.on small{color:var(--accent-2)}
+.seg button:disabled{cursor:not-allowed}
+.seg button:disabled:not(.on){color:var(--text-3)}
+.seg-xs{padding:2px;gap:2px;border-radius:6px}
+.seg-xs button{height:22px;padding:0 8px;font-size:12px}
+.seg-xs button.on{background:var(--surface-3);color:var(--text);box-shadow:inset 0 0 0 1px var(--border-3)}
+
+/* ================= Header ================= */
+.topbar{position:sticky;top:0;z-index:40;display:flex;align-items:center;gap:12px;height:56px;padding:0 24px;background:var(--bg);border-bottom:1px solid var(--border-2)}
+.brand{display:flex;align-items:center;gap:12px;flex:none}
+.logo{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:var(--surface-2);border:1px solid var(--border-3);color:var(--accent)}
+.brand-name{font-weight:600;font-size:17px;letter-spacing:0}
+.topbar .quit:hover:not(:disabled){color:#ffb3b3;background:var(--red-bg);border-color:var(--red-bd)}
+/* shown after Quit: the agent has exited, so the panel has nothing to show */
+.quitscreen{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:var(--bg);text-align:center;padding:24px}
+.quitscreen[hidden]{display:none}
+.quitscreen b{display:block;font-size:20px;font-weight:600;color:var(--text);margin-bottom:8px}
+.quitscreen p{color:var(--text-3);margin:0;line-height:1.6}
+.topbar .grow{flex:1}
+.pill{--c:var(--text-3);display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:15px;border:1px solid var(--border-2);background:var(--surface);color:var(--text-2);font:500 13px/1 var(--sans);white-space:nowrap;flex:none;margin-left:12px}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--c)}
+.pill[data-state=connected]{--c:var(--green);color:var(--text);border-color:var(--green-bd);background:var(--green-bg)}
+.pill[data-state=connecting],.pill[data-state=reconnecting]{--c:var(--yellow);color:var(--text);border-color:var(--yellow-bd);background:var(--yellow-bg)}
+.pill[data-state=connecting] .dot,.pill[data-state=reconnecting] .dot{animation:blink 1s ease-in-out infinite}
+.pill[data-state=offline]{--c:var(--red);color:var(--text);border-color:var(--red-bd);background:var(--red-bg)}
+@keyframes blink{50%{opacity:.3}}
+.chip-rtt{display:inline-flex;align-items:baseline;gap:8px;height:30px;padding:0 12px;border-radius:8px;border:1px solid var(--border-2);background:var(--surface);font:500 13px/28px var(--mono);color:var(--text-2);flex:none;font-variant-numeric:tabular-nums}
+.chip-rtt small{font:400 12px/1 var(--sans);color:var(--text-3)}
+.chip-rtt b{font-weight:500;color:var(--text-3)}
+.chip-rtt.r-fast b{color:var(--green)}.chip-rtt.r-mid b{color:var(--yellow)}.chip-rtt.r-slow b{color:var(--red)}
+
+/* ================= Layout ================= */
+main{flex:1;display:flex;flex-direction:column;gap:16px;width:100%;max-width:1680px;margin:0 auto;padding:16px 24px 24px}
+.card{background:var(--surface);border:1px solid var(--border-2);border-radius:14px}
+.label{font:500 13px/1.2 var(--sans);color:var(--text-2)}
+
+/* ================= Route console ================= */
+.console{display:flex;flex-direction:column;gap:20px;padding:20px}
+/* signature: the route line */
+.urlbar{display:flex;align-items:stretch;height:56px;border-radius:10px;border:1px solid var(--border-3);background:var(--inset);overflow:hidden;transition:border-color .2s var(--ease)}
+.urlbar.live{border-color:var(--accent-bd)}
+.urlbar[data-state=offline]{border-color:var(--red-bd)}
+.urlbar .route-from{display:flex;align-items:center;padding:0 20px;background:var(--surface-2);border-right:1px solid var(--border-2);font:500 16px/1 var(--mono);color:var(--text);flex:none}
+.urlbar .route-line{position:relative;flex:0 0 112px;min-width:48px}
+.urlbar .route-line::before{content:"";position:absolute;left:12px;right:20px;top:50%;border-top:2px dashed var(--border-3);transform:translateY(-1px)}
+.urlbar .route-line::after{content:"";position:absolute;right:12px;top:50%;width:8px;height:8px;border-top:2px solid var(--border-3);border-right:2px solid var(--border-3);transform:translateY(-50%) rotate(45deg)}
+.urlbar.live .route-line::before{border-top-style:solid;border-top-color:var(--accent)}
+.urlbar.live .route-line::after{border-color:var(--accent)}
+.urlbar .route-line i{position:absolute;left:50%;top:50%;width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:var(--text-3);box-shadow:0 0 0 4px var(--inset)}
+.urlbar[data-state=connected] .route-line i{background:var(--green)}
+.urlbar[data-state=connecting] .route-line i,.urlbar[data-state=reconnecting] .route-line i{background:var(--yellow);animation:blink 1s ease-in-out infinite}
+.urlbar[data-state=offline] .route-line i{background:var(--red)}
+.urlbar .scheme{display:none;align-items:center;align-self:center;height:24px;padding:0 8px;margin-right:12px;border-radius:6px;border:1px solid var(--accent-bd);background:var(--accent-bg);color:var(--accent-2);font:600 12px/1 var(--mono);flex:none}
+.urlbar.live .scheme{display:flex}
+.urlbar .url{flex:1;min-width:0;padding:0 16px 0 0;font:500 18px/54px var(--mono);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:color .12s var(--ease)}
+.urlbar .url.ph{color:var(--text-3);cursor:default;font-family:var(--sans);font-size:15px;font-weight:400}
+.urlbar[data-state=offline] .url.ph{color:#ffb3b3}
+.urlbar .url:not(.ph):hover{color:var(--accent-2)}
+.urlbar .ubtn{display:inline-flex;align-items:center;gap:8px;height:100%;padding:0 20px;border:0;border-left:1px solid var(--border-2);background:var(--surface-2);color:var(--text);font:500 14px/1 var(--sans);text-decoration:none;transition:background-color .12s var(--ease),color .12s var(--ease);flex:none}
+.urlbar .ubtn:hover:not(:disabled){background:var(--surface-3)}
+.urlbar .ubtn:disabled{color:var(--text-3);background:transparent;cursor:not-allowed}
+.urlbar .ubtn.done{color:var(--green)}
+.urlbar .ubtn:focus-visible{outline-offset:-2px}
+
+/* config row */
+.config{display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px}
+.fld{display:flex;flex-direction:column;gap:8px;min-width:0}
+.fld-h{display:flex;align-items:center;gap:8px}
+.config .f-port{flex:0 0 120px}
+.config .f-sub{flex:1 1 160px}
+.config .f-relay{flex:2 1 240px}
+.config .grow{display:none}
+/* optional auth row (token + certificate pin) */
+.config-auth{margin-top:-4px}
+.config-auth .f-token{flex:1 1 240px}
+.config-auth .f-fp{flex:2 1 320px}
+.config-auth .f-token .tok{position:relative;display:flex}
+.config-auth .f-token .inp{padding-right:64px}
+.config-auth .tok-eye{position:absolute;right:4px;top:5px;height:30px}
+.config-auth .cfg-hint{flex:1 1 100%;font:400 12px/1.4 var(--sans);color:var(--text-3)}
+.config-auth .cfg-hint b{font-weight:500;color:var(--green)}
+/* share source, network scope, pairing link, QR popover */
+.config-target .f-port{flex:0 0 120px}
+.config .f-path{flex:1 1 320px}
+.config .pathrow,.config .pairrow{display:flex;gap:8px}
+.config .pathrow .btn,.config .pairrow .btn{flex:none;height:40px;padding:0 16px;font-size:14px}
+.config .f-lan{flex:0 1 300px}
+select.inp{appearance:none;-webkit-appearance:none;padding-right:32px;background:var(--inset) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2397a3b3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center/14px}
+.config-net{margin-top:-4px}
+.config-net .cfg-hint{flex:1 1 100%;font:400 12px/1.4 var(--sans);color:var(--text-3)}
+.config-auth .f-pair{flex:1 1 100%}
+/* remote relay: collapsed by default, so first-time users only see the local controls */
+.remote{display:flex;flex-direction:column;gap:12px;margin-top:-4px}
+.remote-h{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.remote-h .rtoggle{gap:8px;padding:0 10px 0 6px;color:var(--text-2)}
+.remote-h .rtoggle .ic{transition:transform .15s var(--ease)}
+.remote-h .rtoggle[aria-expanded=true] .ic{transform:rotate(90deg)}
+.remote-h .rstate{font:400 12px/1.4 var(--sans);color:var(--text-3);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.remote-h .rstate b{font-weight:500;color:var(--yellow)}
+.config-auth .f-relay{flex:2 1 260px}
+.config-auth .f-rem{flex:1 1 100%;flex-direction:row;align-items:center;flex-wrap:wrap;gap:16px}
+.chk{display:inline-flex;align-items:center;gap:8px;font:400 13px/1.2 var(--sans);color:var(--text-2);cursor:pointer}
+.chk input{width:16px;height:16px;margin:0;accent-color:var(--accent);cursor:pointer}
+.chk input:disabled{cursor:not-allowed}
+.urlwrap{position:relative}
+.urlbar .ubtn.on{color:var(--accent-2)}
+.qrpop{position:absolute;right:0;top:calc(100% + 8px);z-index:30;display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px;max-width:min(320px,100%);border-radius:12px;border:1px solid var(--border-3);background:var(--surface-3);box-shadow:0 12px 28px rgba(0,0,0,.55)}
+.qrpop img{display:block;width:208px;height:208px;border-radius:6px;background:#fff;image-rendering:pixelated}
+.qrpop code{font:500 12px/1.4 var(--mono);color:var(--text);word-break:break-all;text-align:center;user-select:all}
+.qrpop small{font-size:12px;color:var(--text-3)}
+#toggleBtn{flex:none;height:40px;min-width:184px;padding:0 24px;font-size:15px}
+#toggleBtn:disabled:not(.btn-danger){background:var(--surface-3);border-color:var(--border-2);color:var(--text-3)}
+
+/* ================= Banner ================= */
+.banner{display:flex;align-items:flex-start;gap:12px;padding:12px 12px 12px 16px;border-radius:10px;border:1px solid var(--yellow-bd);background:var(--yellow-bg);color:#f6e2a8;animation:drop .2s var(--ease)}
+.banner.err{border-color:var(--red-bd);background:var(--red-bg);color:#ffc6c6}
+.banner .ic{margin-top:2px}
+.banner .b-txt{flex:1;min-width:0;font-size:14px}
+.banner .b-txt b{font-weight:600;color:var(--text)}
+.banner code{font:13px var(--mono);word-break:break-word}
+@keyframes drop{from{opacity:0;transform:translateY(-4px)}}
+
+/* ================= Telemetry strip ================= */
+.metrics{display:grid;grid-template-columns:1.7fr 1fr 1fr 1fr;gap:1px;background:var(--border-2);border:1px solid var(--border-2);border-radius:14px;overflow:hidden}
+.metric.card{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:20px;row-gap:8px;align-content:start;min-width:0;padding:16px 20px;border:0;border-radius:0;background:var(--surface)}
+.m-head{grid-column:1 / -1;grid-row:1;display:flex;align-items:center;gap:8px;min-height:20px}
+.m-title{font:600 14px/1.2 var(--sans);color:var(--text)}
+.m-unit{margin-left:auto;font:400 12px/1 var(--mono);color:var(--text-3)}
+.m-value{grid-column:1;grid-row:2;align-self:center;display:flex;align-items:baseline;gap:8px;font:600 32px/1.1 var(--sans);font-variant-numeric:tabular-nums;white-space:nowrap}
+.m-value small{font:400 13px/1 var(--sans);color:var(--text-3)}
+.m-split{grid-column:1;grid-row:2;align-self:center;display:flex;flex-direction:column;gap:8px;min-width:112px}
+.m-split div{display:flex;align-items:baseline;gap:12px;justify-content:space-between;min-width:0}
+.m-split em{display:flex;align-items:center;gap:8px;font:400 13px/1.2 var(--sans);font-style:normal;color:var(--text-3)}
+.m-split em i{width:10px;height:3px;border-radius:2px;display:inline-block}
+.m-split span{font:600 17px/1.2 var(--sans);font-variant-numeric:tabular-nums;white-space:nowrap}
+.spark{grid-column:2;grid-row:2;align-self:stretch;display:block;width:100%;min-width:64px;height:56px;overflow:visible;cursor:crosshair}
+.spark .sl-base{stroke:var(--border-3);stroke-width:1}
+.spark .sl-grid{stroke:var(--border-2);stroke-width:1;stroke-dasharray:2 4}
+.spark .sl-cursor{stroke:var(--text-3);stroke-width:1;stroke-dasharray:2 2}
+.spark .sl-ring{stroke:var(--surface);stroke-width:1.5}
+.spark path[stroke]{stroke-width:2}
+/* chart colors: one accent for the series that matters, neutral for the rest */
+.spark path[stroke],.spark stop{stroke-linecap:round}
+#spRtt path[stroke],#spReq path[stroke],#spStreams path[stroke],.spark path[stroke="#f0f0f0"]{stroke:var(--accent)}
+#spRtt stop,#spReq stop,#spStreams stop,.spark stop[stop-color="#f0f0f0"]{stop-color:var(--accent)}
+#spRtt circle,#spReq circle,#spStreams circle,.spark circle[fill="#f0f0f0"]{fill:var(--accent)}
+.spark path[stroke="#9d9d9d"]{stroke:var(--text-3)}
+.spark stop[stop-color="#9d9d9d"]{stop-color:var(--text-3)}
+.spark circle[fill="#9d9d9d"]{fill:var(--text-3)}
+.m-foot{grid-column:1 / -1;grid-row:3;padding-top:10px;border-top:1px solid var(--border);font:400 12px/1.4 var(--mono);color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.m-foot b{color:var(--text);font-weight:500}
+.m-foot.hov{color:var(--text-2)}
+.t-fast{color:var(--green)!important}.t-mid{color:var(--yellow)!important}.t-slow{color:var(--red)!important}
+
+/* ================= Inspector ================= */
+.inspector{flex:1 1 560px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);grid-template-rows:minmax(0,1fr);min-height:560px;max-height:1100px;overflow:hidden}
+.pane{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;container-type:inline-size}
+.pane + .pane{border-left:1px solid var(--border-2)}
+.pane-h{display:flex;align-items:center;gap:12px;height:52px;padding:0 12px 0 16px;border-bottom:1px solid var(--border-2);flex:none}
+.pane-h h2{font:600 17px/1 var(--sans);white-space:nowrap}
+.count{font:500 13px/1 var(--mono);color:var(--text-3);font-variant-numeric:tabular-nums}
+#live{display:inline-flex;align-items:center;gap:8px;font:400 13px/1 var(--sans);color:var(--text-3);white-space:nowrap}
+#live i{width:8px;height:8px;border-radius:50%;background:var(--text-3)}
+#live[data-state=live] i{background:var(--green)}
+#live[data-state=live]{color:var(--text-2)}
+#live[data-state=connecting] i{background:var(--yellow);animation:blink 1s infinite}
+#live[data-state=down] i{background:var(--red)}
+#live[data-state=paused] i{background:var(--blue)}
+.newbadge{font:600 12px/1 var(--mono);color:var(--blue);margin-left:4px}
+.toolbar{display:flex;align-items:center;gap:8px 12px;padding:8px 12px;border-bottom:1px solid var(--border-2);background:var(--surface-2);flex-wrap:wrap;flex:none}
+.search{position:relative;flex:1 1 168px;min-width:140px}
+.search .ic{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--text-3)}
+.search .inp{height:30px;padding-left:32px;padding-right:32px;font-size:13px}
+.search kbd{position:absolute;right:5px;top:50%;transform:translateY(-50%)}
+.chips{display:flex;gap:2px;flex-wrap:wrap}
+.chip{height:26px;padding:0 8px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--text-3);font:500 12px/1 var(--mono);transition:background-color .12s var(--ease),color .12s var(--ease)}
+.chip:hover{color:var(--text);background:var(--hover)}
+.chip.on{color:var(--accent-2);background:var(--accent-bg);border-color:var(--accent-bd)}
+.sel-mini{height:26px;padding:0 24px 0 8px;border-radius:6px;border:1px solid var(--border-3);background:var(--inset) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2397a3b3' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 4px center/12px;-webkit-appearance:none;appearance:none;font:500 12px/1 var(--mono);color:var(--text-2);outline:none}
+.sel-mini:focus{border-color:var(--accent)}
+.thead,.row{display:grid;grid-template-columns:80px minmax(0,1fr) 72px 152px 76px;gap:12px;align-items:center;padding:0 16px}
+.thead{height:32px;flex:none;border-bottom:1px solid var(--border-2);background:var(--surface);font:500 12px/1 var(--sans);color:var(--text-3)}
+.thead .r{text-align:right}
+.list{position:relative;flex:1;overflow:auto;min-height:0;outline:none;overscroll-behavior:contain}
+.row{height:40px;border-bottom:1px solid var(--border);cursor:pointer;position:relative;transition:background-color .12s var(--ease)}
+.row:hover{background:var(--hover)}
+.row.sel{background:var(--accent-bg)}
+.row.sel::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+.row.new{animation:rowin .4s var(--ease)}
+@keyframes rowin{0%{opacity:0;transform:translateY(-4px)}100%{opacity:1;transform:none}}
+.row.sel.new{animation:none}
+.row > span{display:flex;align-items:center;min-width:0}
+.row > .c-t{justify-content:flex-end}
+.c-p{display:flex;align-items:center;gap:8px;min-width:0}
+.path{font:400 14px/1.3 var(--mono);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.path .q{color:var(--text-3)}
+.c-l{display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.lbar{flex:1;height:4px;border-radius:2px;background:var(--border);overflow:hidden;max-width:64px}
+.lbar i{display:block;height:100%;border-radius:2px;transition:width .3s var(--ease)}
+.lv{font:400 13px/1 var(--mono);color:var(--text-2);font-variant-numeric:tabular-nums;min-width:64px;text-align:right}
+.c-t{font:400 12px/1 var(--mono);color:var(--text-3);text-align:right;font-variant-numeric:tabular-nums}
+.l-fast{background:var(--green)}.l-mid{background:var(--yellow)}.l-slow{background:var(--red)}
+.pane-f{display:flex;align-items:center;gap:16px;height:36px;padding:0 16px;border-top:1px solid var(--border-2);background:var(--surface-2);font:400 12px/1 var(--sans);color:var(--text-3);flex:none;overflow:hidden;white-space:nowrap}
+.pane-f span{display:inline-flex;align-items:center;gap:4px}
+
+/* method: colored mono text with a dot. status: colored text with a dot */
+.mb{--m:var(--text-3);display:inline-flex;align-items:center;gap:8px;font:600 12px/1 var(--mono);color:var(--m)}
+.mb::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.mb-GET{--m:#86b6ff}.mb-POST{--m:#f5b65a}.mb-PUT{--m:#5fd9c4}.mb-PATCH{--m:#c9a7ff}.mb-DELETE{--m:var(--red)}.mb-HEAD,.mb-OPTIONS,.mb-X{--m:var(--text-2)}
+.sp{display:inline-flex;align-items:center;gap:8px;font:600 14px/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--text-3)}
+.sp::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.sp-1{color:var(--text-2)}
+.sp-2{color:var(--green)}
+.sp-3{color:var(--blue)}
+.sp-4{color:var(--yellow)}
+.sp-5,.sp-err{color:var(--red)}
+.sp-0{color:var(--text-3)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 6px;border-radius:4px;font:500 11px/1 var(--mono);flex:none;border:1px solid var(--border-3);color:var(--text-2)}
+.tag-replay{color:var(--accent-2);border-color:var(--accent-bd);background:var(--accent-bg)}
+.tag-ws{color:#c9a7ff;border-color:rgba(201,167,255,.45)}
+.tag-gz{color:var(--text-2)}
+.tag-err{color:var(--red);border-color:var(--red-bd)}
+
+/* empty states */
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;height:100%;min-height:224px;padding:40px 32px;color:var(--text-3)}
+.empty .e-ill{position:relative;width:56px;height:56px;border-radius:14px;display:grid;place-items:center;margin-bottom:8px;border:1px solid var(--border-3);background:var(--surface-2)}
+.empty .e-ill .ic{width:24px;height:24px;color:var(--text-2)}
+.empty .e-ill.pulse{border-color:var(--accent-bd)}
+.empty .e-ill.pulse .ic{color:var(--accent-2)}
+.empty .e-ill.pulse::after{content:"";position:absolute;inset:-1px;border-radius:14px;border:1px solid var(--accent);animation:ring 2s var(--ease) infinite}
+@keyframes ring{0%{opacity:.7;transform:scale(1)}100%{opacity:0;transform:scale(1.5)}}
+.empty b{color:var(--text);font-weight:600;font-size:16px}
+.empty p{max-width:400px;font-size:14px;line-height:1.6}
+.empty code{font:13px var(--mono);color:var(--accent-2);background:var(--inset);border:1px solid var(--border-2);padding:2px 6px;border-radius:4px;word-break:break-all}
+.empty .btn{margin-top:8px}
+.empty-mini{padding:32px 16px;text-align:center;color:var(--text-3);font-size:13px;border:1px dashed var(--border-3);border-radius:8px}
+.empty-mini b{display:block;color:var(--text-2);font-weight:500;margin-bottom:4px}
+
+/* ================= Detail ================= */
+.detail{display:flex;flex-direction:column;flex:1;min-height:0}
+.sum{padding:16px 20px;border-bottom:1px solid var(--border);flex:none}
+.sum-top{display:flex;align-items:flex-start;gap:12px;min-width:0}
+.sum-top .mb{padding-top:5px;font-size:13px}
+.sum-url{font:500 15px/1.5 var(--mono);color:var(--text);min-width:0;overflow:hidden;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.sum-url .h{color:var(--text-3)}
+.sum-url .q{color:var(--text-3)}
+.sum-meta{display:flex;align-items:center;gap:8px 20px;margin-top:12px;flex-wrap:wrap}
+.meta{display:inline-flex;align-items:center;gap:8px;font:500 13px/1 var(--mono);color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
+.meta small{font:400 12px/1 var(--sans);color:var(--text-3)}
+.st-text{font:400 13px/1 var(--sans);color:var(--text-2)}
+.callout{display:flex;gap:8px;align-items:flex-start;margin:12px 16px 0;padding:8px 12px;border-radius:8px;border:1px solid var(--red-bd);background:var(--red-bg);color:#ffc6c6;font:13px/1.5 var(--mono);word-break:break-word;flex:none}
+.callout .ic{margin-top:2px;color:var(--red)}
+.tabs{display:flex;gap:4px;padding:0 12px;border-bottom:1px solid var(--border-2);overflow-x:auto;flex:none;scrollbar-width:none;margin-top:8px}
+.tabs::-webkit-scrollbar{display:none}
+.tab{position:relative;display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 12px;border:0;background:none;color:var(--text-3);font:500 14px/1 var(--sans);white-space:nowrap;transition:color .12s var(--ease)}
+.tab:hover{color:var(--text)}
+.tab.on{color:var(--text)}
+.tab.on::after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;border-radius:2px;background:var(--accent)}
+.tab em{font:400 12px/1 var(--mono);font-style:normal;color:var(--text-3)}
+.view{flex:1;overflow:auto;min-height:0;padding:16px 20px}
+.sec{margin-bottom:24px}
+.sec:last-child{margin-bottom:0}
+.sec-h{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.sec-h h4{font:600 13px/1 var(--sans);color:var(--text-2)}
+.kv{display:grid;grid-template-columns:minmax(120px,32%) minmax(0,1fr);border:1px solid var(--border-2);border-radius:8px;overflow:hidden;font:13px/1.5 var(--mono)}
+.kv > div{padding:8px 12px;border-bottom:1px solid var(--border);word-break:break-word;min-width:0}
+.kv > div:nth-last-child(-n+2){border-bottom:0}
+.kv .k{color:var(--text-3);background:var(--surface-2);border-right:1px solid var(--border)}
+.kv .v{color:var(--text)}
+.kv.hdr .k{color:var(--text-2)}
+.timing{border:1px solid var(--border-2);border-radius:8px;padding:16px;background:var(--surface-2)}
+.tbar{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--border)}
+.tbar i{display:block;height:100%}
+.tbar .w{background:var(--accent)}
+.tbar .d{background:var(--text-3)}
+.tleg{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:12px;font:400 13px/1 var(--mono);color:var(--text-2)}
+.tleg span{display:inline-flex;align-items:center;gap:8px}
+.tleg i{width:8px;height:8px;border-radius:2px}
+.tleg b{color:var(--text);font-weight:600}
+.btool{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.ftag{font:600 11px/1 var(--mono);padding:4px 6px;border-radius:4px;color:var(--text-2);border:1px solid var(--border-3)}
+.bsize{font:400 12px/1 var(--mono);color:var(--text-3)}
+.bnote{display:inline-flex;align-items:center;gap:4px;font:400 12px/1 var(--sans);color:var(--text-3)}
+.bnote.warn{color:var(--yellow)}
+.bnote .ic{width:14px;height:14px}
+.code{margin:0;padding:12px 16px;border-radius:8px;border:1px solid var(--border-2);background:var(--inset);font:13px/1.6 var(--mono);color:#e4eaf2;white-space:pre-wrap;word-break:break-word;tab-size:2;overflow:auto}
+.code.bin{color:var(--text-3)}
+.j-k{color:#8ab4ff}.j-s{color:#7fdca8}.j-n{color:#f2c14e}.j-b{color:#5fd9c4}.j-z{color:#ff6b6b}.j-p{color:#97a3b3}
+
+/* curl split button + menu */
+.split{position:relative;display:inline-flex}
+.split > .btn:first-child{border-top-right-radius:0;border-bottom-right-radius:0}
+.split > .btn:nth-child(2){border-top-left-radius:0;border-bottom-left-radius:0;border-left:0;padding:0 8px}
+.menu{position:absolute;right:0;top:calc(100% + 8px);z-index:30;min-width:240px;padding:4px;border-radius:10px;border:1px solid var(--border-3);background:var(--surface-3);box-shadow:0 12px 28px rgba(0,0,0,.55);opacity:0;transform:translateY(-4px);transform-origin:top right;pointer-events:none;transition:opacity .14s var(--ease),transform .14s var(--ease)}
+.menu.open{opacity:1;transform:none;pointer-events:auto}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;padding:8px;border:0;border-radius:6px;background:transparent;color:var(--text-2);font:500 13px/1.2 var(--sans);text-align:left}
+.menu button:hover{background:var(--hover);color:var(--text)}
+.menu button small{display:block;font:400 12px/1.3 var(--mono);color:var(--text-3);margin-top:4px}
+.menu .chk{width:16px;color:var(--accent-2);visibility:hidden}
+.menu button.cur .chk{visibility:visible}
+
+/* ================= Replay drawer ================= */
+.drawer{position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;background:var(--surface);opacity:0;transform:translateX(16px);pointer-events:none;visibility:hidden;transition:opacity .2s var(--ease),transform .2s var(--ease),visibility 0s .2s;box-shadow:-16px 0 24px -16px rgba(0,0,0,.7)}
+.drawer.open{opacity:1;transform:none;pointer-events:auto;visibility:visible;transition:opacity .2s var(--ease),transform .2s var(--ease),visibility 0s}
+.drawer-h{display:flex;align-items:center;gap:12px;height:52px;padding:0 12px 0 16px;border-bottom:1px solid var(--border-2);flex:none}
+.dh-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--accent-bg);color:var(--accent-2)}
+.dh-title{display:flex;flex-direction:column;gap:4px;min-width:0}
+.dh-title b{font:600 15px/1 var(--sans)}
+.dh-title span{font:400 12px/1 var(--mono);color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.drawer-b{flex:1;overflow:auto;padding:16px 20px;display:flex;flex-direction:column;gap:16px}
+.rp-target{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font:400 13px/1.4 var(--sans);color:var(--text-3)}
+.rp-target code{font:13px var(--mono);color:var(--accent-2);background:var(--inset);border:1px solid var(--border-2);padding:2px 8px;border-radius:4px}
+.rp-line{display:grid;grid-template-columns:112px minmax(0,1fr);gap:8px}
+.rp-line .inp{font-weight:500}
+.rp-act{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.rp-act .btn{height:36px;padding:0 20px;font-size:14px}
+.rp-act .hint{display:inline-flex;align-items:center;gap:4px;font:400 12px/1 var(--sans);color:var(--text-3)}
+.rp-res{border:1px solid var(--border-3);border-radius:10px;overflow:hidden;background:var(--surface-2);animation:drop .2s var(--ease)}
+.rp-res-h{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:12px;border-bottom:1px solid var(--border)}
+.rp-res-h b{font:600 13px/1 var(--sans)}
+.rp-res .tabs{margin-top:0;padding:0 8px}
+.rp-res .view{padding:12px;max-height:none}
+.rp-err{padding:12px;color:#ffc6c6;font:13px/1.5 var(--mono);word-break:break-word}
+
+/* ================= Toasts ================= */
+#toasts{position:fixed;right:24px;bottom:24px;z-index:100;display:flex;flex-direction:column;align-items:flex-end;gap:8px;pointer-events:none}
+.toast{pointer-events:auto;display:flex;align-items:center;gap:12px;max-width:432px;padding:12px 16px 12px 12px;border-radius:10px;border:1px solid var(--border-3);background:var(--surface-3);box-shadow:0 12px 28px rgba(0,0,0,.55);font:400 14px/1.4 var(--sans);color:var(--text);animation:tin .2s var(--ease)}
+.toast .ic{width:16px;height:16px}
+.toast.t-ok .ic{color:var(--green)}.toast.t-err .ic{color:var(--red)}.toast.t-warn .ic{color:var(--yellow)}.toast.t-info .ic{color:var(--accent-2)}
+.toast.t-err{border-color:var(--red-bd)}
+.toast span{word-break:break-word}
+.toast.out{opacity:0;transform:translateY(4px);transition:opacity .2s var(--ease),transform .2s var(--ease)}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}}
+
+/* ================= Responsive ================= */
+@container (max-width:560px){
+  .thead,.row{grid-template-columns:76px minmax(0,1fr) 64px 112px;gap:8px}
+  .c-t,.row > .c-t{display:none}
+  .lbar{max-width:32px}
+  .lv{min-width:56px}
+}
+@container (max-width:400px){
+  .thead,.row{grid-template-columns:72px minmax(0,1fr) 56px 72px}
+  .lbar{display:none}
+}
+@media (max-width:1280px){
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:1060px){
+  .inspector{display:flex;flex-direction:column;flex:none;min-height:0;max-height:none;overflow:visible}
+  .pane + .pane{border-left:0;border-top:1px solid var(--border-2)}
+  .pane:first-child{height:440px}
+  .pane:last-child{height:640px}
+  .chip-rtt{display:none}
+  .inspector.card{overflow:hidden}
+}
+@media (max-width:760px){
+  .topbar{padding:0 12px}
+  main{padding:12px}
+  .console{padding:16px}
+  .urlbar{height:auto;flex-wrap:wrap}
+  .urlbar .route-from{flex:1 1 auto;height:44px;padding:0 12px;font-size:14px;border-right:0}
+  .urlbar .route-line,.urlbar .scheme{display:none!important}
+  .urlbar .url{order:5;flex:1 0 100%;height:44px;padding:0 12px;font-size:14px;line-height:44px;border-top:1px solid var(--border-2)}
+  .urlbar .ubtn{height:44px;padding:0 14px}
+  .urlbar .ubtn span{display:none}
+  .config .fld{flex:1 1 100%}
+  .config .f-port{flex:1 1 100%}
+  #toggleBtn{width:100%}
+  .metrics{grid-template-columns:1fr}
+  .pane-f{display:none}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<!-- ======================= HEADER ======================= -->
+<header class="topbar">
+  <div class="brand">
+    <div class="logo"><svg class="ic ic-lg" viewBox="0 0 24 24" style="stroke-width:1.75"><path d="M4 20v-7a8 8 0 0 1 16 0v7"/><path d="M9 20v-5a3 3 0 0 1 6 0v5" opacity=".6"/></svg></div>
+    <span class="brand-name">Snap Tunnel</span>
+  </div>
+  <div id="pill" class="pill" data-state="stopped" role="status" aria-live="polite" title="Tunnel state"><span class="dot"></span><span id="pillTxt">Stopped</span></div>
+  <div id="rttChip" class="chip-rtt" title="Tunnel round-trip time (mux PING/PONG)"><small>RTT</small><b id="rttChipVal">—</b></div>
+  <span class="grow"></span>
+  <button id="quitBtn" class="btn btn-ghost btn-sm quit" type="button" title="Stop any tunnel and exit Snap Tunnel"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></svg><span>Quit</span></button>
+</header>
+
+<main>
+  <!-- ======================= ROUTE + CONFIG ======================= -->
+  <section class="card console" aria-label="Tunnel">
+    <div class="urlwrap">
+    <div id="urlbar" class="urlbar">
+      <span class="route-from" id="routeFrom">localhost</span><span class="route-line" aria-hidden="true"><i></i></span><span class="scheme" id="urlScheme"><span id="urlSchemeTxt">URL</span></span>
+      <span id="pubUrl" class="url ph" title="Click to copy">Start a tunnel to get a public URL</span>
+      <a id="openBtn" class="ubtn" target="_blank" rel="noopener noreferrer" title="Open in new tab" hidden><svg class="ic" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a>
+      <button id="copyBtn" class="ubtn" type="button" disabled title="Copy public URL"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg><span>Copy</span></button>
+      <button id="qrBtn" class="ubtn" type="button" disabled aria-expanded="false" aria-controls="qrPop" title="Show a QR code for this URL"><svg class="ic" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h3v3h-3zM20 14v3M14 20h3M20 20h.01"/></svg><span>QR</span></button>
+    </div>
+    <div id="qrPop" class="qrpop" role="dialog" aria-label="QR code for the public URL" hidden>
+      <img id="qrImg" alt="QR code of the public URL" width="208" height="208">
+      <code id="qrUrl"></code>
+      <small>Scan with a phone camera to open it.</small>
+    </div>
+    </div>
+    <div class="config config-target" aria-label="What to share">
+      <div class="fld"><span class="label">Source</span>
+        <div class="seg" id="srcSeg" role="radiogroup" aria-label="What to share">
+          <button type="button" data-src="port" role="radio" aria-checked="true" class="on">Local port</button>
+          <button type="button" data-src="folder" role="radio" aria-checked="false">Folder</button>
+          <button type="button" data-src="file" role="radio" aria-checked="false">File</button>
+        </div>
+      </div>
+      <div class="fld f-port" id="portFld"><label class="label" for="port">Local port</label>
+        <input id="port" class="inp" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="3000"></div>
+      <div class="fld f-path" id="pathFld" hidden><label class="label" for="path" id="pathLbl">Folder</label>
+        <div class="pathrow"><input id="path" class="inp" autocomplete="off" spellcheck="false" placeholder="Type a path or press Browse">
+          <button id="browseBtn" class="btn" type="button">Browse</button></div></div>
+    </div>
+    <div class="config" aria-label="Tunnel configuration">
+      <div class="fld f-sub"><label class="label" for="sub">Subdomain</label>
+        <input id="sub" class="inp" autocomplete="off" spellcheck="false" placeholder="demo" maxlength="32"></div>
+      <div class="grow"></div>
+      <button id="toggleBtn" class="btn btn-primary" type="button"></button>
+    </div>
+    <div class="config config-net" id="netRow" aria-label="Who can open the link">
+      <div class="fld"><span class="label">Network</span>
+        <div class="seg" id="netSeg" role="radiogroup" aria-label="Who can open the link">
+          <button type="button" data-scope="local" role="radio" aria-checked="true" class="on">This PC</button>
+          <button type="button" data-scope="lan" role="radio" aria-checked="false">Local Wi-Fi</button>
+        </div>
+      </div>
+      <div class="fld f-lan" id="lanFld" hidden><label class="label" for="lanSel">LAN address</label>
+        <select id="lanSel" class="inp" aria-label="LAN address phones will use"></select></div>
+      <div class="cfg-hint" id="netHint"></div>
+    </div>
+    <div class="remote" id="remoteBox">
+      <div class="remote-h">
+        <button id="remoteToggle" class="btn btn-ghost btn-sm rtoggle" type="button" aria-expanded="false" aria-controls="remotePanel"><svg class="ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>Remote relay</button>
+        <span class="rstate" id="remoteState"></span>
+        <button id="resetLocalBtn" class="btn btn-sm" type="button" hidden title="Go back to the relay Snap Tunnel runs on this PC">Reset to local</button>
+      </div>
+      <div class="config config-auth" id="remotePanel" aria-label="Remote relay" hidden>
+        <div class="fld f-relay"><label class="label" for="relay">Relay server</label>
+          <input id="relay" class="inp" autocomplete="off" spellcheck="false" placeholder="relay.example.com:9000"></div>
+        <div class="fld f-pair"><label class="label" for="pair">Pairing link <span class="muted">· optional</span></label>
+          <div class="pairrow"><input id="pair" class="inp" autocomplete="off" spellcheck="false" placeholder="mytunnel://relay.example.com:9000?token=…&amp;fp=…">
+            <button id="pairBtn" class="btn" type="button">Apply</button></div></div>
+        <div class="fld f-token"><label class="label" for="token">Auth token <span class="muted">· optional</span></label>
+          <div class="tok"><input id="token" class="inp" type="password" autocomplete="off" spellcheck="false" placeholder="from the relay's startup output">
+            <button id="tokEye" class="btn btn-ghost btn-xs tok-eye" type="button" aria-label="Show token" aria-pressed="false">Show</button></div></div>
+        <div class="fld f-fp"><label class="label" for="certfp">Cert SHA-256 <span class="muted">· optional</span></label>
+          <input id="certfp" class="inp" autocomplete="off" spellcheck="false" placeholder="64 hex characters (colons allowed)"></div>
+        <div class="fld f-rem">
+          <label class="chk" for="remember"><input id="remember" type="checkbox"> Remember this relay</label>
+          <button id="forgetBtn" class="btn btn-sm" type="button" hidden>Forget</button>
+          <span class="cfg-hint" id="rememberHint">Saves address, token and pin to this PC's user config folder, only if ticked.</span>
+        </div>
+        <div class="cfg-hint" id="authHint"></div>
+      </div>
+    </div>
+  </section>
+
+  <div id="banner" class="banner" role="alert" hidden>
+    <svg class="ic" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>
+    <div class="b-txt" id="bannerTxt"></div>
+    <button class="icon-btn" id="bannerClose" type="button" title="Dismiss" style="width:24px;height:24px"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+  </div>
+
+  <!-- ======================= TELEMETRY ======================= -->
+  <section class="metrics" aria-label="Live telemetry">
+    <article class="card metric lead">
+      <div class="m-head"><span class="m-title">Tunnel RTT</span><span class="m-unit">ms · 60s</span></div>
+      <div class="m-value"><span id="mRtt">—</span><small id="mRttSub"></small></div>
+      <svg class="spark" id="spRtt" aria-hidden="true"></svg>
+      <div class="m-foot" id="fRtt">min — · avg — · max —</div>
+    </article>
+    <article class="card metric">
+      <div class="m-head"><span class="m-title">Throughput</span><span class="m-unit">bytes/s</span></div>
+      <div class="m-split">
+        <div><em><i style="background:var(--accent)"></i>Received</em><span id="mRx">0 B/s</span></div>
+        <div><em><i style="background:var(--text-3)"></i>Sent</em><span id="mTx">0 B/s</span></div>
+      </div>
+      <svg class="spark" id="spIO" aria-hidden="true"></svg>
+      <div class="m-foot" id="fIO">in 0 B · out 0 B</div>
+    </article>
+    <article class="card metric">
+      <div class="m-head"><span class="m-title">HTTP requests</span><span class="m-unit">req/s · 60s</span></div>
+      <div class="m-value"><span id="mReq">0</span><small id="mReqSub">captured</small></div>
+      <svg class="spark" id="spReq" aria-hidden="true"></svg>
+      <div class="m-foot" id="fReq">p95 — · errors —</div>
+    </article>
+    <article class="card metric">
+      <div class="m-head"><span class="m-title">Mux streams</span><span class="m-unit">concurrent</span></div>
+      <div class="m-value"><span id="mStreams">0</span><small id="mStreamsSub"></small></div>
+      <svg class="spark" id="spStreams" aria-hidden="true"></svg>
+      <div class="m-foot" id="fStreams">uptime — · 0 reconnects</div>
+    </article>
+  </section>
+
+  <!-- ======================= INSPECTOR ======================= -->
+  <section class="card inspector" aria-label="Traffic inspector">
+    <!-- Left: waterfall -->
+    <div class="pane">
+      <div class="pane-h">
+        <h2>Requests</h2><span class="count" id="cnt">0</span>
+        <span class="live" id="live" data-state="connecting"><i></i><span id="liveTxt">Connecting</span></span>
+        <span class="grow"></span>
+        <button id="pauseBtn" class="btn btn-ghost btn-sm" type="button" title="Pause / resume the live stream"></button>
+        <button id="clearBtn" class="btn btn-ghost btn-sm" type="button" title="Clear the list"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Clear</button>
+      </div>
+      <div class="toolbar">
+        <div class="search"><svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="q" class="inp" placeholder="Filter requests" autocomplete="off" spellcheck="false" aria-label="Filter requests"><kbd>/</kbd></div>
+        <div class="chips" id="methodChips" role="group" aria-label="Method filter">
+          <button class="chip on" data-m="ALL" type="button">ALL</button><button class="chip" data-m="GET" type="button">GET</button><button class="chip" data-m="POST" type="button">POST</button><button class="chip" data-m="PUT" type="button">PUT</button><button class="chip" data-m="PATCH" type="button">PATCH</button><button class="chip" data-m="DELETE" type="button">DEL</button><button class="chip" data-m="OTHER" type="button">…</button>
+        </div>
+        <select id="statusSel" class="sel-mini" aria-label="Status filter">
+          <option value="ALL">Any status</option><option value="2xx">2xx</option><option value="3xx">3xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="ERR">Errors</option>
+        </select>
+      </div>
+      <div class="thead"><span>Method</span><span>Path</span><span>Status</span><span class="r">Latency</span><span class="r c-t">Time</span></div>
+      <div class="list" id="list" tabindex="0" role="listbox" aria-label="Captured requests"></div>
+      <div class="pane-f">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>R</kbd> replay</span><span><kbd>Esc</kbd> close</span><span><kbd>/</kbd> search</span>
+      </div>
+    </div>
+
+    <!-- Right: inspector -->
+    <div class="pane" id="detailPane">
+      <div class="pane-h">
+        <h2>Inspector</h2><span class="grow"></span>
+        <div class="split" id="curlSplit">
+          <button id="curlBtn" class="btn btn-sm" type="button" disabled title="Copy as cURL"><svg class="ic" viewBox="0 0 24 24"><path d="m5 17 5-5-5-5M12 19h7"/></svg><span id="curlLbl">Copy as cURL</span></button>
+          <button id="curlMenuBtn" class="btn btn-sm" type="button" disabled aria-haspopup="menu" aria-expanded="false" title="cURL flavor"><svg class="ic" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+          <div class="menu" id="curlMenu" role="menu">
+            <button type="button" role="menuitem" data-flavor="bash"><svg class="ic chk" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span>cURL (bash)<small>macOS · Linux · Git Bash · WSL</small></span></button>
+            <button type="button" role="menuitem" data-flavor="cmd"><svg class="ic chk" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span>cURL (Windows cmd)<small>curl.exe in Command Prompt</small></span></button>
+          </div>
+        </div>
+        <button id="replayBtn" class="btn btn-sm" type="button" disabled title="Edit and replay (R)"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Edit and replay</button>
+      </div>
+      <div class="detail" id="detail"></div>
+
+      <aside class="drawer" id="drawer" aria-hidden="true" aria-label="Edit and replay">
+        <div class="drawer-h">
+          <span class="dh-icon"><svg class="ic" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></span>
+          <div class="dh-title"><b>Edit and replay</b><span id="rpSrc">—</span></div>
+          <span class="grow"></span>
+          <button id="rpReset" class="btn btn-ghost btn-sm" type="button">Reset</button>
+          <button id="rpClose" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div class="drawer-b">
+          <div class="rp-target"><span>Sends directly to</span><code id="rpTarget">http://127.0.0.1</code><span class="muted">· Content-Length is recomputed</span></div>
+          <div class="rp-line">
+            <input id="rpMethod" class="inp" list="rpMethods" spellcheck="false" autocomplete="off" aria-label="Method">
+            <datalist id="rpMethods"><option value="GET"></option><option value="POST"></option><option value="PUT"></option><option value="PATCH"></option><option value="DELETE"></option><option value="HEAD"></option><option value="OPTIONS"></option></datalist>
+            <input id="rpPath" class="inp" spellcheck="false" autocomplete="off" placeholder="/path?query=1" aria-label="Path and query">
+          </div>
+          <div class="fld"><div class="fld-h"><label class="label" for="rpHeaders">Headers</label><span class="muted mono" style="font-size:12px" id="rpHdrCount"></span><span class="grow"></span><span class="muted" style="font-size:12px">one <span class="mono">Key: Value</span> per line</span></div>
+            <textarea id="rpHeaders" class="inp" rows="7" spellcheck="false"></textarea></div>
+          <div class="fld"><div class="fld-h"><label class="label" for="rpBody">Body</label><span class="grow"></span><button id="rpFmt" class="btn btn-xs" type="button">Format JSON</button></div>
+            <textarea id="rpBody" class="inp" rows="8" spellcheck="false"></textarea></div>
+          <div class="rp-act">
+            <button id="rpSend" class="btn btn-accent" type="button"></button>
+            <span class="hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> send</span>
+          </div>
+          <div id="rpResult"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<div id="quitScreen" class="quitscreen" role="status" hidden><div><b>Snap Tunnel has stopped</b><p>Any tunnel was closed. You can close this tab.<br>Start <code>snaptunnel.exe</code> again to bring the Control Panel back.</p></div></div>
+<noscript><p style="padding:20px;color:#ff6b6b">This dashboard needs JavaScript.</p></noscript>
+
+<script>
+(function(){
+"use strict";
+
+/* ============================================================
+   Backend contract — must match cmd/client/main.go & inspector.go
+   ============================================================ */
+const API = Object.freeze({
+  STATUS: '/api/status',        // GET
+  START:  '/api/tunnel/start',  // POST {localPort | targetMode+targetPath, subdomain, relayAddr, mode, token?, certFP?, networkScope?, lanIP?, pairingLink?, rememberRelay?}
+  SAVED:  '/api/saved-relay',   // GET -> metadata of the opt-in saved remote relay (never its token) | DELETE -> forget it
+  STOP:   '/api/tunnel/stop',   // POST
+  EVENTS: '/api/events',        // GET (SSE)
+  REPLAY: '/api/replay',        // POST {method, path, headers, body, localPort?}
+  BROWSE: '/api/browse',        // GET ?kind=folder|file -> {status: ok|cancelled|unsupported|error, path?, message?}
+  LAN:    '/api/lan-ips',       // GET -> {recommended, ips: [{ip, iface, virtual}]}
+  QR:     '/api/qr',            // GET -> image/svg+xml of the active tunnel's public URL (404 when stopped)
+  QUIT:   '/api/shutdown'       // POST -> stops any tunnel and exits the program
+});
+const SUB_RE = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;   // == subdomainRE in main.go
+const TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;       // == tokenChars in inspector.go
+const HIST = 60;            // sparkline window (samples, ~1/s)
+const MAX_ENTRIES = 1000;   // client-side cap (server ring holds 200)
+const START_TIMEOUT = 70000; // server: (dial 10s + handshake 10s) x up to 3 attempts, 2 retries ~2s apart
+
+/* ============================== helpers ============================== */
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ls = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v == null ? d : v; }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, v); }catch(e){} }
+};
+const f1 = n => (Math.round(n * 10) / 10).toString();
+function fmtBytes(n){
+  n = +n || 0; const a = Math.abs(n);
+  if (a < 1024) return Math.round(n) + ' B';
+  if (a < 1048576) return (n / 1024).toFixed(a < 10240 ? 1 : 0) + ' KB';
+  if (a < 1073741824) return (n / 1048576).toFixed(a < 10485760 ? 2 : 1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+const fmtRate = n => fmtBytes(n) + '/s';
+function fmtNum(ms){ ms = +ms || 0; return ms >= 100 ? String(Math.round(ms)) : ms >= 10 ? ms.toFixed(1) : ms.toFixed(2); }
+function fmtDur(ms){ ms = +ms || 0; if (ms >= 1000) return (ms / 1000).toFixed(ms >= 10000 ? 1 : 2) + ' s'; return fmtNum(ms) + ' ms'; }
+function fmtClock(t, withMs){
+  const d = new Date(t), p = (n, w) => String(n).padStart(w || 2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + (withMs ? '.' + p(d.getMilliseconds(), 3) : '');
+}
+function fmtUptime(s){
+  s = Math.floor(+s || 0);
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  if (d) return d + 'd ' + h + 'h'; if (h) return h + 'h ' + m + 'm'; if (m) return m + 'm ' + x + 's'; return x + 's';
+}
+const latClass = ms => ms < 50 ? 'fast' : ms < 250 ? 'mid' : 'slow';
+const KNOWN_M = ['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'];
+const methodClass = m => 'mb mb-' + (KNOWN_M.includes(m) ? m : 'X');
+function statusClass(e){ if (!e.status) return e.error ? 'sp sp-err' : 'sp sp-0'; return 'sp sp-' + Math.min(5, Math.max(1, Math.floor(e.status / 100))); }
+const statusLabel = e => e.status ? String(e.status) : (e.error ? 'ERR' : '—');
+const isTyping = () => { const t = document.activeElement; return !!t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)); };
+function hv(pairs, name){ name = name.toLowerCase(); for (const p of pairs) if (p[0].toLowerCase() === name) return p[1]; return ''; }
+
+const I = {
+  check:'<svg class="ic" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>',
+  alert:'<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>',
+  info:'<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
+  copy:'<svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
+  play:'<svg class="ic" viewBox="0 0 24 24"><path d="M7 4.8v14.4L19 12z" fill="currentColor" stroke="none"/></svg>',
+  stop:'<svg class="ic" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/></svg>',
+  spin:'<svg class="ic spin" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.2-8.56"/></svg>',
+  pause:'<svg class="ic" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg>',
+  send:'<svg class="ic" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>',
+  radar:'<svg class="ic" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
+  plug:'<svg class="ic" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/></svg>',
+  filter:'<svg class="ic" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>',
+  cursor:'<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 14h8"/></svg>',
+  off:'<svg class="ic" viewBox="0 0 24 24"><path d="M2 12h3M19 12h3M12 2v3M12 19v3"/><circle cx="12" cy="12" r="5"/><path d="m4 4 16 16"/></svg>',
+  arrow:'<svg class="ic" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>'
+};
+
+/* ============================== toasts & clipboard ============================== */
+function toast(msg, kind, ms){
+  kind = kind || 'ok';
+  const box = $('toasts'), t = document.createElement('div');
+  t.className = 'toast t-' + kind; t.setAttribute('role', 'status');
+  t.innerHTML = (kind === 'ok' ? I.check : kind === 'info' ? I.info : I.alert) + '<span>' + esc(msg) + '</span>';
+  box.appendChild(t);
+  while (box.children.length > 4) box.firstChild.remove();
+  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 220); }, ms || (kind === 'err' ? 5500 : 2200));
+}
+async function copyText(text){
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:-1000px;left:0;opacity:0';
+    document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); return ok;
+  } catch (e) { return false; }
+}
+
+/* ============================== fetch wrapper ============================== */
+async function api(path, opt){
+  opt = opt || {};
+  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), opt.timeout || 8000);
+  try {
+    const init = { method: opt.method || 'GET', cache: 'no-store', signal: ctl.signal, headers: {} };
+    if (opt.body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opt.body); }
+    const r = await fetch(path, init);
+    const text = await r.text();
+    let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
+    return { ok: r.ok, status: r.status, data: data, text: text };
+  } finally { clearTimeout(to); }
+}
+
+/* ============================== state ============================== */
+const S = {
+  backendUp: null, status: null, running: false, starting: false, stopping: false, cancelled: false,
+  url: '',
+  src: 'port', scope: 'local', lan: { ips: [], recommended: '' }, pair: null, qrOpen: false, qrFor: '', qrV: 0,
+  relayReady: false, remoteOpen: false, saved: null,
+  entries: [], map: new Map(), lastId: 0, sel: null, total: 0, newIds: new Set(),
+  filter: { method: 'ALL', status: 'ALL', q: '' },
+  paused: false, pauseId: 0,
+  tab: 'overview', bodyView: { req: 'pretty', res: 'pretty', rp: 'pretty' }, rpTab: 'body',
+  rpFor: null, replaying: false, lastReplay: null,
+  curl: ls.get('mt.curl', 'bash') === 'cmd' ? 'cmd' : 'bash',
+  hist: { rtt: [], rttAt: [], rx: [], tx: [], streams: [] }, lastPingSeq: null,
+  last: { t: null, rx: 0, tx: 0 }, rate: { rx: 0, tx: 0 },
+  dismissedErr: null, renderQueued: false
+};
+function push(a, v){ a.push(v); if (a.length > HIST) a.shift(); }
+
+/* ============================== entry model (inspector.go Entry) ============================== */
+function hdrPairs(h){
+  const out = [];
+  if (!h || typeof h !== 'object') return out;
+  Object.keys(h).sort((a, b) => a.localeCompare(b)).forEach(k => {
+    const v = h[k]; (Array.isArray(v) ? v : [v]).forEach(x => out.push([k, String(x == null ? '' : x)]));
+  });
+  return out;
+}
+function norm(r){
+  const path = r.path || '/', query = r.query || '';
+  return {
+    id: Number(r.id) || 0, rawTime: r.time, time: Date.parse(r.time) || Date.now(),
+    method: String(r.method || 'GET').toUpperCase(), path: path, query: query,
+    url: r.url || (path + (query ? '?' + query : '')), proto: r.proto || '', host: r.host || '', remote: r.remoteAddr || '',
+    status: r.status | 0, statusText: r.statusText || '', latency: +r.latencyMs || 0, ttfb: +r.ttfbMs || 0,
+    reqH: hdrPairs(r.requestHeaders), resH: hdrPairs(r.responseHeaders),
+    reqBody: r.requestBody || '', reqSize: +r.requestBodySize || 0, reqTrunc: !!r.requestBodyTruncated, reqBin: !!r.requestBodyBinary,
+    resBody: r.responseBody || '', resSize: +r.responseBodySize || 0, resTrunc: !!r.responseBodyTruncated, resBin: !!r.responseBodyBinary,
+    decodedFrom: r.responseBodyDecodedFrom || '', replay: !!r.replay, upgraded: !!r.upgraded, error: r.error || '',
+    _kind: {}
+  };
+}
+const cur = () => S.sel != null ? S.map.get(S.sel) || null : null;
+
+/* ============================== sparklines (inline SVG) ============================== */
+const charts = {};
+const f = n => (Math.round(n * 10) / 10);
+function monoPath(p){ // monotone cubic interpolation (no overshoot)
+  const n = p.length;
+  if (n === 2) return 'M' + f(p[0][0]) + ',' + f(p[0][1]) + 'L' + f(p[1][0]) + ',' + f(p[1][1]);
+  const dx = [], m = [], t = [];
+  for (let i = 0; i < n - 1; i++) { dx[i] = p[i + 1][0] - p[i][0]; m[i] = (p[i + 1][1] - p[i][1]) / (dx[i] || 1); }
+  t[0] = m[0]; t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) t[i] = 0;
+    else t[i] = 3 * (dx[i - 1] + dx[i]) / ((2 * dx[i] + dx[i - 1]) / m[i - 1] + (dx[i] + 2 * dx[i - 1]) / m[i]);
+  }
+  let d = 'M' + f(p[0][0]) + ',' + f(p[0][1]);
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    d += 'C' + f(p[i][0] + h) + ',' + f(p[i][1] + t[i] * h) + ' ' + f(p[i + 1][0] - h) + ',' + f(p[i + 1][1] - t[i + 1] * h) + ' ' + f(p[i + 1][0]) + ',' + f(p[i + 1][1]);
+  }
+  return d;
+}
+function defineChart(id, getSeries, opts){
+  const svg = $(id);
+  const c = charts[id] = { svg: svg, getSeries: getSeries, min: (opts && opts.min) || 1, hover: null, onHover: opts && opts.onHover };
+  svg.addEventListener('mousemove', ev => {
+    const r = svg.getBoundingClientRect(); if (!r.width) return;
+    const k = Math.max(0, Math.min(HIST - 1, Math.round((ev.clientX - r.left) / (r.width / (HIST - 1)))));
+    if (k !== c.hover) { c.hover = k; drawChart(id); if (c.onHover) c.onHover(); }
+  });
+  svg.addEventListener('mouseleave', () => { c.hover = null; drawChart(id); if (c.onHover) c.onHover(); });
+}
+function seriesAt(s, k){ const j = k - (HIST - s.data.length); return j >= 0 ? s.data[j] : null; }
+function drawChart(id){
+  const c = charts[id], svg = c.svg;
+  const W = Math.max(40, Math.round(svg.clientWidth || svg.getBoundingClientRect().width || 200));
+  const H = Math.max(24, Math.round(svg.clientHeight || 44));
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  const series = c.getSeries();
+  let max = 0;
+  series.forEach(s => s.data.forEach(v => { if (v != null && v > max) max = v; }));
+  max = Math.max(max, c.min) * 1.18;
+  const pad = 3, step = W / (HIST - 1);
+  const X = (len, j) => (HIST - len + j) * step, Y = v => H - pad - (v / max) * (H - pad * 2);
+  let defs = '', body = '<line class="sl-grid" x1="0" x2="' + W + '" y1="' + f(H / 2) + '" y2="' + f(H / 2) + '"/><line class="sl-base" x1="0" x2="' + W + '" y1="' + (H - .5) + '" y2="' + (H - .5) + '"/>';
+  series.forEach((s, si) => {
+    const gid = id + '-g' + si, len = s.data.length;
+    defs += '<linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + s.color + '" stop-opacity=".30"/><stop offset="1" stop-color="' + s.color + '" stop-opacity="0"/></linearGradient>';
+    const segs = []; let seg = [];
+    s.data.forEach((v, j) => { if (v == null) { if (seg.length) segs.push(seg); seg = []; } else seg.push([X(len, j), Y(v)]); });
+    if (seg.length) segs.push(seg);
+    segs.forEach(p => {
+      if (p.length === 1) { body += '<circle cx="' + f(p[0][0]) + '" cy="' + f(p[0][1]) + '" r="1.6" fill="' + s.color + '"/>'; return; }
+      const d = monoPath(p);
+      if (s.fill !== false) body += '<path d="' + d + 'L' + f(p[p.length - 1][0]) + ',' + H + 'L' + f(p[0][0]) + ',' + H + 'Z" fill="url(#' + gid + ')"/>';
+      body += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>';
+    });
+    const lv = len ? s.data[len - 1] : null;
+    if (lv != null && c.hover == null) body += '<circle class="sl-dot" cx="' + f(X(len, len - 1)) + '" cy="' + f(Y(lv)) + '" r="2.6" fill="' + s.color + '"/>';
+  });
+  if (c.hover != null) {
+    const x = f(c.hover * step);
+    body += '<line class="sl-cursor" x1="' + x + '" x2="' + x + '" y1="0" y2="' + H + '"/>';
+    series.forEach(s => { const v = seriesAt(s, c.hover); if (v != null) body += '<circle class="sl-ring" cx="' + x + '" cy="' + f(Y(v)) + '" r="3.2" fill="' + s.color + '"/>'; });
+  }
+  svg.innerHTML = '<defs>' + defs + '</defs>' + body;
+}
+const drawAll = () => Object.keys(charts).forEach(drawChart);
+
+function rpsSeries(){
+  const now = Date.now(), out = new Array(HIST).fill(0), start = now - HIST * 1000;
+  for (const e of S.entries) { // newest first
+    if (e.time < start) break;
+    const k = Math.floor((e.time - start) / 1000);
+    if (k >= 0 && k < HIST) out[k]++;
+  }
+  return out;
+}
+const ago = k => { const s = HIST - 1 - k; return s <= 0 ? 'now' : s + 's ago'; };
+
+/* ============================== status / controls ============================== */
+const STATE_LABEL = { connected: 'Connected', connecting: 'Connecting', reconnecting: 'Reconnecting', stopped: 'Stopped', offline: 'Agent offline' };
+function setPill(state){
+  const p = $('pill');
+  if (p.dataset.state !== state) { p.dataset.state = state; p.classList.remove('bump'); void p.offsetWidth; p.classList.add('bump'); }
+  $('pillTxt').textContent = STATE_LABEL[state] || state;
+}
+function renderButton(){
+  const b = $('toggleBtn'); let cls, html, dis = false;
+  if (S.stopping) { cls = 'btn btn-danger'; html = I.spin + '<span>Stopping</span>'; dis = true; }
+  else if (S.starting) { cls = 'btn btn-danger'; html = I.spin + '<span>Connecting · cancel</span>'; }
+  else if (S.running) { cls = 'btn btn-danger'; html = I.stop + '<span>Stop tunnel</span>'; }
+  else { cls = 'btn btn-primary'; html = I.play + '<span>Start tunnel</span>'; dis = S.backendUp === false; }
+  if (b.className !== cls) b.className = cls;
+  if (b.innerHTML !== html) b.innerHTML = html;
+  b.disabled = dis;
+  const lock = S.running || S.starting;
+  ['port', 'path', 'browseBtn', 'sub', 'relay', 'pair', 'pairBtn', 'lanSel', 'token', 'certfp', 'tokEye', 'remember', 'forgetBtn', 'resetLocalBtn'].forEach(id => { $(id).disabled = lock; });
+  ['srcSeg', 'netSeg'].forEach(id => $(id).querySelectorAll('button').forEach(x => { x.disabled = lock; }));
+}
+const isLoopbackRelay = v => /^(?:\w+:\/\/)?(?:127(?:\.\d+){3}|localhost|\[?::1\]?)(?::\d+)?\/?$/i.test((v || '').trim());
+const relayAddrOf = v => String(v || '').trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+/* the relay Snap Tunnel runs on this PC: the one it launched, else the -relay default */
+function localAddr(){
+  const st = S.status;
+  return (st && (st.localRelay || (isLoopbackRelay(st.defaultRelay) ? st.defaultRelay : ''))) || '127.0.0.1:9000';
+}
+/* loopback spellings of one port are the same relay: localhost:9000 == 127.0.0.1:9000 == [::1]:9000 */
+function relayKey(v){
+  const a = relayAddrOf(v); if (!a) return '';
+  return isLoopbackRelay(a) ? '127.0.0.1:' + (/:(\d+)$/.exec(a) || [0, '9000'])[1] : a;
+}
+const relayBlank = () => !$('relay').value.trim();
+/* blank or loopback = the local relay (This PC / Local Wi-Fi apply); anything else is remote */
+const relayIsLocal = () => relayBlank() || isLoopbackRelay($('relay').value);
+const relayDiffers = () => !relayBlank() && relayKey($('relay').value) !== relayKey(localAddr());
+const savedMeta = () => (S.saved && S.saved.saved) ? S.saved : null;
+function pairActive(){ return !!S.pair && relayAddrOf($('relay').value) === (S.pair.host + ':' + S.pair.port).toLowerCase(); }
+function savedActive(){ const sv = savedMeta(); return !!sv && relayAddrOf($('relay').value) === String(sv.relayAddr || '').toLowerCase(); }
+function renderAuthHint(){
+  const st = S.status, el = $('authHint');
+  const sv = savedMeta();
+  let html;
+  if (pairActive()) html = '<b>paired with ' + esc(S.pair.host + ':' + S.pair.port) + '</b> — relay, token and certificate pin come from the link' + (S.pair.domain ? ' (public URL: ' + esc((S.pair.scheme || 'https') + '://<name>.' + S.pair.domain) + ')' : '') + '. Edit them below only if you need to.';
+  else if (savedActive()) html = '<b>saved relay</b> — token ' + (sv.hasToken ? 'and certificate pin (' + esc(sv.certFPPrefix || '') + '…) are stored on this PC' : 'is not needed') + '; just press Start. <span class="muted">Forget removes them.</span>';
+  else if (st && st.relayOverride && relayKey($('relay').value) === relayKey(st.defaultRelay || '')) html = '<b>from the command line</b> (-relay / -pair) — token and certificate pin were given there.';
+  else if (relayIsLocal() && st && st.localRelay) html = '<b>local relay managed</b> — token and certificate pin are filled in automatically. Only needed for a remote relay.';
+  else html = 'Needed for a remote relay: paste a pairing link above, or the token and certificate SHA-256 the relay printed on startup.';
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+/* ---------- remote relay section ---------- */
+function setRemoteOpen(open){
+  S.remoteOpen = !!open;
+  $('remoteToggle').setAttribute('aria-expanded', String(S.remoteOpen));
+  $('remotePanel').hidden = !S.remoteOpen;
+}
+function renderRemote(){
+  const differs = relayDiffers(), sv = savedMeta();
+  $('resetLocalBtn').hidden = !differs;
+  $('forgetBtn').hidden = !sv;
+  const rs = $('remoteState');
+  const html = differs ? '<b>' + esc(relayAddrOf($('relay').value)) + '</b>' + (savedActive() ? ' · saved' : '') : 'optional · sharing through the relay on this PC';
+  if (rs.innerHTML !== html) rs.innerHTML = html;
+  $('remember').closest('.chk').hidden = !differs;
+  if (!differs) $('remember').checked = false;
+  $('rememberHint').hidden = !differs;
+}
+function expandRemoteIfNeeded(){ if (relayDiffers()) setRemoteOpen(true); }
+function resetToLocal(){
+  $('relay').value = localAddr();
+  $('token').value = ''; $('certfp').value = ''; $('pair').value = '';
+  S.pair = null; $('remember').checked = false;
+  setRemoteOpen(false);
+  renderNet(); renderAuthHint(); renderRemote(); renderUrl();
+  toast('Back to the relay on this PC', 'info', 1800);
+}
+async function forgetSaved(){
+  try {
+    const r = await api(API.SAVED, { method: 'DELETE', timeout: 5000 });
+    if (r.ok) { S.saved = r.data || null; toast('Saved relay forgotten', 'info', 1800); }
+    else toast('Could not forget the saved relay: ' + ((r.data && r.data.error) || 'HTTP ' + r.status), 'err');
+  } catch (e) { toast('Local agent unreachable: ' + e.message, 'err'); }
+  renderAuthHint(); renderRemote();
+}
+/* first status after load: the relay field starts on the ACTIVE relay, never on a value remembered by the browser */
+function initRelayField(st){
+  if (S.relayReady) return;
+  S.relayReady = true;
+  const sv = st.savedRelay && st.savedRelay.saved ? st.savedRelay : null;
+  let v;
+  if (st.relayOverride) v = st.defaultRelay;                // -relay / -pair on the command line
+  else if (sv) v = sv.relayAddr;                            // opt-in saved remote relay
+  else v = st.localRelay || st.defaultRelay || '127.0.0.1:9000';
+  $('relay').value = v || '127.0.0.1:9000';
+  if (sv && relayKey(v) === relayKey(sv.relayAddr)) $('remember').checked = true;
+  expandRemoteIfNeeded();
+}
+const baseName = p => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+
+/* ---------- share source (port | folder | file) ---------- */
+function setSrc(v, silent){
+  v = v === 'folder' || v === 'file' ? v : 'port';
+  const changed = S.src !== v; S.src = v;
+  $('srcSeg').querySelectorAll('button').forEach(b => { const on = b.dataset.src === v; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
+  $('portFld').hidden = v !== 'port'; $('pathFld').hidden = v === 'port';
+  $('pathLbl').textContent = v === 'file' ? 'File' : 'Folder';
+  if (changed) $('path').value = ls.get('mt.path.' + v, '');
+  if (!silent) ls.set('mt.src', v);
+  renderButton(); renderUrl();
+}
+async function browse(){
+  const kind = S.src === 'file' ? 'file' : 'folder', b = $('browseBtn');
+  b.disabled = true;
+  try {
+    const r = await api(API.BROWSE + '?kind=' + kind, { timeout: 600000 });
+    const d = r.data || {};
+    if (d.status === 'ok' && d.path) { $('path').value = d.path; ls.set('mt.path.' + S.src, d.path); renderUrl(); }
+    else if (d.status === 'cancelled') { /* nothing chosen */ }
+    else if (d.status === 'unsupported') { toast(d.message || 'No file dialog here: type the path instead', 'info', 4500); $('path').focus(); }
+    else toast(d.message || d.error || 'Could not open the dialog: type the path instead', 'err');
+  } catch (e) { toast('Browse failed: ' + (e.name === 'AbortError' ? 'timeout' : e.message), 'err'); }
+  finally { b.disabled = S.running || S.starting; }
+}
+
+/* ---------- network scope (This PC | Local Wi-Fi) ---------- */
+const NET_HINT = {
+  local: 'Only this PC can open the link; no firewall prompt.',
+  lan: 'Phone must be on the same Wi-Fi; Windows may ask once to allow Private networks. The link uses nip.io, which needs working DNS (internet access on the Wi-Fi or hotspot).'
+};
+function renderNet(){
+  const loop = relayIsLocal();
+  $('netRow').hidden = !loop;
+  $('lanFld').hidden = !(loop && S.scope === 'lan');
+  const h = NET_HINT[S.scope];
+  if ($('netHint').textContent !== h) $('netHint').textContent = h;
+}
+function setScope(v, silent){
+  v = v === 'lan' ? 'lan' : 'local';
+  S.scope = v;
+  $('netSeg').querySelectorAll('button').forEach(b => { const on = b.dataset.scope === v; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
+  if (!silent) ls.set('mt.scope', v);
+  renderNet();
+  if (v === 'lan') loadLan();
+}
+async function loadLan(){
+  try {
+    const r = await api(API.LAN, { timeout: 4000 });
+    if (r.ok && r.data && Array.isArray(r.data.ips)) { S.lan = r.data; renderLan(); }
+  } catch (e) { /* the select keeps its last content */ }
+}
+function renderLan(){
+  const sel = $('lanSel'), ips = S.lan.ips || [];
+  const want = sel.value || ls.get('mt.lan', '');
+  sel.innerHTML = ips.length
+    ? ips.map(c => '<option value="' + esc(c.ip) + '">' + esc(c.ip) + ' · ' + esc(c.iface) + (c.virtual ? ' (virtual)' : '') + '</option>').join('')
+    : '<option value="">No LAN address found</option>';
+  sel.value = ips.some(c => c.ip === want) ? want : (S.lan.recommended || (ips[0] && ips[0].ip) || '');
+}
+
+/* ---------- pairing link ---------- */
+const PAIR_FP_HINT = 'A pairing link starts with mytunnel:// — paste a 64-hex fingerprint into Cert SHA-256 below';
+function parsePair(raw){
+  raw = String(raw || '').trim().replace(/^["'`\u201c\u2018]+|["'`\u201d\u2019]+$/g, '').replace(/[\/\\]+$/, '').trim(); // quotes / trailing slash a shell or URI handler may add
+  if (!raw) throw new Error('Paste a mytunnel:// pairing link first');
+  if (!/:\/\//.test(raw) && /^[0-9a-f]{64}$/i.test(raw.replace(/[:\s-]/g, ''))) throw new Error(PAIR_FP_HINT);
+  if (!/^mytunnel:\/\//i.test(raw)) throw new Error('A pairing link starts with mytunnel://');
+  if (/[<>]/.test(raw)) throw new Error('The link still has a <placeholder>: put the relay address in its place');
+  let u; try { u = new URL(raw); } catch (e) { throw new Error('Malformed pairing link'); }
+  if (!u.hostname) throw new Error('The pairing link has no host');
+  if (!u.port) throw new Error('The pairing link has no port (expected host:port)');
+  const q = u.searchParams, token = (q.get('token') || '').trim();
+  if (!token) throw new Error('The pairing link has no token');
+  const fp = (q.get('fp') || '').replace(/[:\s-]/g, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(fp)) throw new Error('The pairing link needs fp = 64 hex characters (SHA-256 of the relay certificate)');
+  const scheme = (q.get('scheme') || '').toLowerCase();
+  if (scheme && scheme !== 'http' && scheme !== 'https') throw new Error('The pairing link scheme must be http or https');
+  return { raw: raw, host: u.hostname, port: u.port, token: token, fp: fp, domain: (q.get('domain') || '').trim().toLowerCase(), scheme: scheme };
+}
+function applyPair(){
+  let p;
+  try { p = parsePair($('pair').value); } catch (e) { return invalid('pair', e.message); }
+  $('relay').value = p.host + ':' + p.port;
+  $('token').value = p.token; $('certfp').value = p.fp;   // the token is never stored by the browser
+  S.pair = p; $('pair').value = '';                       // do not leave the secret on screen
+  setRemoteOpen(true);
+  renderNet(); renderAuthHint(); renderRemote();
+  toast('Paired with ' + p.host + ':' + p.port, 'ok');
+}
+
+/* ---------- QR code next to the public URL ---------- */
+function renderQr(){
+  const open = S.qrOpen && !!S.url;
+  $('qrBtn').disabled = !S.url; $('qrBtn').classList.toggle('on', open); $('qrBtn').setAttribute('aria-expanded', open);
+  $('qrPop').hidden = !open;
+  if (!S.url) { S.qrOpen = false; S.qrFor = ''; return; }
+  if (open && S.qrFor !== S.url) { S.qrFor = S.url; $('qrImg').src = API.QR + '?v=' + (++S.qrV); $('qrUrl').textContent = S.url; }
+}
+function toggleQr(open){ S.qrOpen = open == null ? !S.qrOpen : open; if (S.qrOpen) S.qrFor = ''; renderQr(); }
+function renderUrl(){
+  const st = S.status;
+  let url = '', ph;
+  if (S.backendUp === false) ph = 'Local agent unreachable — is snaptunnel.exe running?';
+  else if (st && st.publicUrl) url = st.publicUrl;
+  else if (S.starting || (st && st.state === 'connecting')) ph = 'Negotiating with relay';
+  else if (st && st.state === 'reconnecting') ph = 'Reconnecting to relay';
+  else ph = 'Start a tunnel to get a public URL';
+  const el = $('pubUrl'), txt = url || ph;
+  if (el.textContent !== txt) el.textContent = txt;
+  el.classList.toggle('ph', !url);
+  el.title = url ? 'Click to copy' : '';
+  S.url = url;
+  $('copyBtn').disabled = !url;
+  const web = /^https?:\/\//i.test(url);
+  $('openBtn').hidden = !web; if (web) $('openBtn').href = url;
+  $('urlbar').classList.toggle('live', !!url);
+  $('urlbar').dataset.state = $('pill').dataset.state;
+  const sm = /^([a-z][a-z0-9+.-]*):/i.exec(url);
+  $('urlSchemeTxt').textContent = sm ? sm[1].toLowerCase() : 'url';
+  const tm = (S.running && st && st.targetMode) || S.src;
+  const tp = (S.running && st && st.targetPath) || $('path').value;
+  $('routeFrom').textContent = tm === 'port' ? 'localhost:' + ((st && st.localPort) || $('port').value.trim() || '—')
+    : (tm === 'file' ? 'file' : 'folder') + ' · ' + (baseName(tp) || '—');
+  renderQr();
+}
+function renderBanner(){
+  const st = S.status, el = $('banner'); let html = '', kind = '', key = '';
+  if (S.backendUp === false) { kind = 'err'; key = 'agent'; html = '<b>Local agent unreachable.</b> The dashboard cannot reach <code>' + esc(location.host) + '</code> — retrying every second.'; }
+  else if (st && st.state === 'reconnecting') { key = 'rc:' + st.lastError; html = '<b>Connection to relay lost — reconnecting with backoff.</b>' + (st.lastError ? ' Last error: <code>' + esc(st.lastError) + '</code>' : '') + (st.reconnects ? ' · ' + st.reconnects + ' reconnect' + (st.reconnects === 1 ? '' : 's') : ''); }
+  else if (st && st.state === 'stopped' && st.lastError && !S.starting) { kind = 'err'; key = 'st:' + st.lastError; html = '<b>Tunnel is stopped.</b> Last error: <code>' + esc(st.lastError) + '</code>'; }
+  if (!html || S.dismissedErr === key) { el.hidden = true; return; }
+  el.className = 'banner' + (kind ? ' ' + kind : ''); el.dataset.key = key;
+  if ($('bannerTxt').innerHTML !== html) $('bannerTxt').innerHTML = html;
+  el.hidden = false;
+}
+function adoptConfig(st){
+  const set = (id, v) => { if (v != null && v !== '' && $(id).value !== String(v)) $(id).value = v; };
+  const tm = st.targetMode || 'port';
+  if (S.src !== tm) setSrc(tm, true);
+  if (tm === 'port') set('port', st.localPort); else set('path', st.targetPath); // localPort is the built-in server's port for folder/file
+  set('sub', st.subdomain); set('relay', st.relayAddr);
+  if (st.networkScope && S.scope !== st.networkScope) setScope(st.networkScope, true);
+  if (st.lanIP && $('lanSel').value !== st.lanIP) { if (![].some.call($('lanSel').options, o => o.value === st.lanIP)) $('lanSel').add(new Option(st.lanIP, st.lanIP)); $('lanSel').value = st.lanIP; }
+}
+function applyStatus(st){
+  if (!st || typeof st !== 'object') return;
+  S.status = st; S.backendUp = true;
+  const state = st.state || 'stopped';
+  S.running = state !== 'stopped';
+  setPill(S.starting && state === 'stopped' ? 'connecting' : state);
+  S.saved = st.savedRelay || { saved: false, hasToken: false };
+  if (S.running) { adoptConfig(st); S.relayReady = true; expandRemoteIfNeeded(); }
+  else initRelayField(st);
+  renderButton(); renderUrl(); renderBanner(); renderAuthHint(); renderNet(); renderRemote();
+}
+function sample(st){
+  const now = performance.now(), L = S.last;
+  let rx = 0, tx = 0;
+  if (st && L.t != null) {
+    const dt = (now - L.t) / 1000;
+    if (dt > 0.05 && st.rxBytes >= L.rx && st.txBytes >= L.tx) { rx = (st.rxBytes - L.rx) / dt; tx = (st.txBytes - L.tx) / dt; }
+  }
+  if (st) { L.t = now; L.rx = st.rxBytes || 0; L.tx = st.txBytes || 0; } else L.t = null;
+  S.rate = { rx: rx, tx: tx };
+  push(S.hist.rx, st ? rx : null); push(S.hist.tx, st ? tx : null);
+  sampleRtt(st);
+  push(S.hist.streams, st ? (st.activeStreams || 0) : null);
+}
+
+/* RTT is measured by the tunnel's PING/PONG every few seconds, but the status is
+   polled every second: plot a point only when pingSeq says a NEW round trip
+   completed, never the same stale value again. */
+function sampleRtt(st){
+  const live = !!(st && st.connected && st.rttMs > 0);
+  if (!live) { S.lastPingSeq = null; return; }
+  const seq = Number(st.pingSeq) || 0;
+  if (seq === S.lastPingSeq) return;
+  S.lastPingSeq = seq;
+  push(S.hist.rtt, st.rttMs); push(S.hist.rttAt, Date.now());
+}
+const rttAgo = k => { // age of the hovered RTT sample (samples are seconds apart, not one per slot)
+  const j = k - (HIST - S.hist.rtt.length), t = j >= 0 ? S.hist.rttAt[j] : null;
+  if (t == null) return '';
+  const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+  return sec < 2 ? 'now' : sec + 's ago';
+};
+
+/* ---------- metric cards ---------- */
+function stats(arr){
+  const v = arr.filter(x => x != null); if (!v.length) return null;
+  let mn = Infinity, mx = -Infinity, sum = 0; v.forEach(x => { mn = Math.min(mn, x); mx = Math.max(mx, x); sum += x; });
+  return { min: mn, max: mx, avg: sum / v.length };
+}
+function renderMetrics(){
+  const st = S.status, conn = !!(st && st.connected && S.backendUp);
+  // RTT
+  const rtt = conn ? st.rttMs : 0;
+  const mR = $('mRtt');
+  mR.textContent = conn ? (rtt > 0 ? fmtNum(rtt) : '…') : '—';
+  mR.className = conn && rtt > 0 ? 't-' + latClass(rtt) : '';
+  $('mRttSub').textContent = conn ? (rtt > 0 ? 'ms' : 'measuring') : (st && st.state === 'reconnecting' ? 'link down' : 'offline');
+  const rc = $('rttChip'); rc.className = 'chip-rtt' + (conn && rtt > 0 ? ' r-' + latClass(rtt) : '');
+  $('rttChipVal').textContent = conn && rtt > 0 ? fmtNum(rtt) + ' ms' : '—';
+  footRtt();
+  // throughput
+  $('mRx').textContent = fmtRate(S.rate.rx); $('mTx').textContent = fmtRate(S.rate.tx);
+  footIO();
+  // requests
+  $('mReq').textContent = S.total.toLocaleString();
+  $('mReqSub').textContent = 'captured';
+  footReq();
+  // streams
+  $('mStreams').textContent = st && S.backendUp ? (st.activeStreams || 0).toLocaleString() : '—';
+  $('mStreamsSub').textContent = st && S.running ? 'open now' : '';
+  footStreams();
+  drawAll();
+}
+function setFoot(id, html, hov){ const el = $(id); if (el.innerHTML !== html) el.innerHTML = html; el.classList.toggle('hov', !!hov); }
+function footRtt(){
+  const c = charts.spRtt;
+  if (c && c.hover != null) { const v = seriesAt({ data: S.hist.rtt }, c.hover); setFoot('fRtt', '<b>' + (v != null ? fmtNum(v) + ' ms' : 'no sample') + '</b>' + (v != null ? ' · ' + rttAgo(c.hover) : ''), true); return; }
+  const s = stats(S.hist.rtt);
+  setFoot('fRtt', s ? 'min <b>' + fmtNum(s.min) + '</b> · avg <b>' + fmtNum(s.avg) + '</b> · max <b>' + fmtNum(s.max) + '</b>' : 'min — · avg — · max —');
+}
+function footIO(){
+  const c = charts.spIO, st = S.status;
+  if (c && c.hover != null) {
+    const a = seriesAt({ data: S.hist.rx }, c.hover), b = seriesAt({ data: S.hist.tx }, c.hover);
+    setFoot('fIO', 'in <b>' + (a != null ? fmtRate(a) : '—') + '</b> · out <b>' + (b != null ? fmtRate(b) : '—') + '</b> · ' + ago(c.hover), true); return;
+  }
+  setFoot('fIO', 'in <b>' + fmtBytes(st ? st.rxBytes : 0) + '</b> · out <b>' + fmtBytes(st ? st.txBytes : 0) + '</b>');
+}
+function footReq(){
+  const c = charts.spReq;
+  if (c && c.hover != null) { const v = rpsSeries()[c.hover]; setFoot('fReq', '<b>' + v + ' req</b> · ' + ago(c.hover), true); return; }
+  const win = S.entries.slice(0, 200);
+  if (!win.length) { setFoot('fReq', 'p95 — · errors —'); return; }
+  const lat = win.map(e => e.latency).sort((a, b) => a - b);
+  const p95 = lat[Math.min(lat.length - 1, Math.floor(lat.length * .95))];
+  const errs = win.filter(e => e.error || !e.status || e.status >= 500).length;
+  const rps = rpsSeries().slice(-10).reduce((a, b) => a + b, 0) / 10;
+  setFoot('fReq', 'p95 <b class="t-' + latClass(p95) + '">' + fmtDur(p95) + '</b> · err <b' + (errs ? ' class="t-slow"' : '') + '>' + f1(errs / win.length * 100) + '%</b> · <b>' + f1(rps) + '</b>/s');
+}
+function footStreams(){
+  const c = charts.spStreams, st = S.status;
+  if (c && c.hover != null) { const v = seriesAt({ data: S.hist.streams }, c.hover); setFoot('fStreams', '<b>' + (v != null ? v + ' streams' : 'no sample') + '</b> · ' + ago(c.hover), true); return; }
+  const up = st && st.connected ? fmtUptime(st.uptimeSeconds) : '—', rc = st ? st.reconnects || 0 : 0;
+  setFoot('fStreams', 'uptime <b>' + up + '</b> · <b>' + rc + '</b> reconnect' + (rc === 1 ? '' : 's'));
+}
+
+/* ---------- status polling ---------- */
+let pollTimer = null, pollSeq = 0;
+async function poll(){
+  clearTimeout(pollTimer);
+  if (S.quit) return;
+  const my = ++pollSeq; // only the newest poll may apply results / reschedule
+  try {
+    const r = await api(API.STATUS, { timeout: 3000 });
+    if (my !== pollSeq) return;
+    if (!r.ok || !r.data || typeof r.data.state !== 'string') throw new Error('bad status');
+    const wasDown = S.backendUp === false;
+    applyStatus(r.data); sample(r.data);
+    if (wasDown) { toast('Reconnected to local agent', 'ok'); connectEvents(false); }
+  } catch (e) {
+    if (my !== pollSeq) return;
+    S.backendUp = false; S.running = false;
+    setPill('offline'); sample(null); renderButton(); renderUrl(); renderBanner();
+  }
+  renderMetrics();
+  pollTimer = setTimeout(poll, 1000);
+}
+
+/* ---------- start / stop ---------- */
+function invalid(id, msg){ const el = $(id); el.classList.remove('invalid'); void el.offsetWidth; el.classList.add('invalid'); el.focus(); toast(msg, 'err'); setTimeout(() => el.classList.remove('invalid'), 1600); }
+async function startTunnel(){
+  const port = parseInt($('port').value.trim(), 10), tpath = $('path').value.trim();
+  if (S.src === 'port' && (!(port >= 1 && port <= 65535) || !/^\d+$/.test($('port').value.trim()))) return invalid('port', 'Local port must be a number between 1 and 65535');
+  if (S.src !== 'port' && !tpath) return invalid('path', 'Choose a ' + S.src + ' to share (Browse, or type its path)');
+  const sub = $('sub').value.trim().toLowerCase(); $('sub').value = sub;
+  if (!SUB_RE.test(sub)) return invalid('sub', 'Subdomain: 1–32 chars of a–z, 0–9 or "-" (not at either end)');
+  const relay = $('relay').value.trim(); // blank is fine: the agent then uses the relay it manages on this PC
+  const token = $('token').value.trim(), certFP = $('certfp').value.trim();
+  if (S.src === 'port') ls.set('mt.port', String(port)); else ls.set('mt.path.' + S.src, tpath);
+  ls.set('mt.sub', sub); // the relay, its token and its pin are never kept by the browser
+  S.starting = true; S.cancelled = false; S.dismissedErr = null;
+  setPill('connecting'); renderButton(); renderUrl(); renderBanner();
+  try {
+    const body = { subdomain: sub, relayAddr: relay, mode: 'http', token: token, certFP: certFP, targetMode: S.src };
+    if (S.src === 'port') body.localPort = port; else body.targetPath = tpath;
+    if (relayIsLocal()) { body.networkScope = S.scope; if (S.scope === 'lan') { body.lanIP = $('lanSel').value; ls.set('mt.lan', body.lanIP); } } // scope only applies to the local relay
+    else {
+      if (pairActive()) body.pairingLink = S.pair.raw; // lets the agent also pick up the link's public domain; never stored by the browser
+      if ($('remember').checked) body.rememberRelay = true; // opt-in: the agent saves it, the browser never does
+    }
+    const r = await api(API.START, { method: 'POST', body: body, timeout: START_TIMEOUT });
+    if (r.ok && r.data && typeof r.data.state === 'string') {
+      S.starting = false; applyStatus(r.data);
+      toast('Tunnel online' + (r.data.publicUrl ? ' → ' + r.data.publicUrl : ''), 'ok', 3000);
+      if (r.data.saveError) toast(r.data.saveError, 'err', 7000);
+      else if (body.rememberRelay && r.data.savedRelay) toast('Relay remembered on this PC', 'ok', 2200);
+    } else {
+      S.starting = false;
+      if (r.data && r.data.status) applyStatus(r.data.status);
+      if (S.cancelled) toast('Connection attempt cancelled', 'info');
+      else toast((r.data && r.data.error) || ('Start failed (HTTP ' + r.status + ')'), 'err', 7000);
+    }
+  } catch (e) {
+    S.starting = false;
+    toast(e.name === 'AbortError' ? 'Start timed out — the relay did not answer' : 'Local agent unreachable: ' + e.message, 'err');
+  } finally {
+    S.starting = false; renderButton(); poll();
+  }
+}
+async function stopTunnel(){
+  S.stopping = true; renderButton();
+  try {
+    const r = await api(API.STOP, { method: 'POST', timeout: 10000 });
+    if (r.ok && r.data) { applyStatus(r.data); if (!S.cancelled) toast('Tunnel stopped', 'info'); }
+    else toast('Stop failed: ' + ((r.data && r.data.error) || 'HTTP ' + r.status), 'err');
+  } catch (e) { toast('Local agent unreachable: ' + (e.name === 'AbortError' ? 'timeout' : e.message), 'err'); }
+  finally { S.stopping = false; renderButton(); poll(); }
+}
+function toggleTunnel(){
+  if (S.stopping) return;
+  if (S.starting) { S.cancelled = true; stopTunnel(); return; }
+  if (S.running) stopTunnel(); else startTunnel();
+}
+async function copyUrl(){
+  if (!S.url) return;
+  if (await copyText(S.url)) {
+    toast('Public URL copied', 'ok');
+    const b = $('copyBtn'), sp = b.querySelector('span'); b.classList.add('done'); sp.textContent = 'Copied';
+    clearTimeout(copyUrl.t); copyUrl.t = setTimeout(() => { b.classList.remove('done'); sp.textContent = 'Copy'; }, 1500);
+  } else toast('Copy failed — select the URL manually', 'err');
+}
+
+/* ============================== SSE: /api/events ============================== */
+let es = null, esTimer = null;
+function setLive(state){
+  const el = $('live'), s = S.paused && state === 'live' ? 'paused' : state;
+  el.dataset.state = s;
+  const pending = S.paused ? S.entries.filter(e => e.id > S.pauseId).length : 0;
+  $('liveTxt').innerHTML = s === 'live' ? 'Live' : s === 'paused' ? 'Paused' + (pending ? ' <span class="newbadge">+' + pending + '</span>' : '') : s === 'down' ? 'Disconnected' : 'Connecting';
+}
+function connectEvents(fresh){
+  if (es) { try { es.close(); } catch (e) {} es = null; }
+  clearTimeout(esTimer);
+  if (S.quit) return;
+  const url = !fresh && S.lastId > 0 ? API.EVENTS + '?lastEventId=' + S.lastId : API.EVENTS;
+  let src;
+  try { src = es = new EventSource(url); } catch (e) { esTimer = setTimeout(() => connectEvents(false), 3000); return; }
+  setLive('connecting');
+  src.onopen = () => { if (es === src) setLive('live'); };
+  src.onmessage = ev => { if (es !== src || !ev.data) return; let d; try { d = JSON.parse(ev.data); } catch (e) { return; } ingest(d); };
+  src.onerror = () => {
+    if (es !== src) return;
+    if (src.readyState === EventSource.CLOSED) { setLive('down'); esTimer = setTimeout(() => connectEvents(false), 2500); }
+    else setLive('connecting');
+  };
+}
+/* ---------- quit ---------- */
+async function quitApp(){
+  const live = S.running || S.starting;
+  if (!confirm(live ? 'A tunnel is live. Quit Snap Tunnel and take it offline?' : 'Quit Snap Tunnel?')) return;
+  $('quitBtn').disabled = true;
+  try {
+    const r = await api(API.QUIT, { method: 'POST', timeout: 4000 });
+    if (!r.ok) { $('quitBtn').disabled = false; return toast((r.data && r.data.error) || 'Could not quit (HTTP ' + r.status + ')', 'err'); }
+  } catch (e) { /* the agent may already be gone: that is the goal */ }
+  S.quit = true; clearTimeout(pollTimer); connectEvents(false);
+  $('quitScreen').hidden = false;
+}
+function agentRestarted(){
+  S.entries = []; S.map.clear(); S.lastId = 0; S.total = 0; S.sel = null; S.paused = false; S.pauseId = 0;
+  renderPause(); renderDetail(); scheduleRender();
+  toast('Agent restarted — reloading inspector history', 'info');
+  connectEvents(true);
+}
+function ingest(raw){
+  if (!raw || typeof raw !== 'object' || raw.id == null) return;
+  const id = Number(raw.id); if (!(id > 0)) return;
+  const ex = S.map.get(id);
+  if (ex) { if (ex.rawTime === raw.time) return; return agentRestarted(); } // entries are immutable: same id, different entry => restart
+  if (id <= S.lastId) return agentRestarted();
+  const e = norm(raw);
+  S.lastId = id; S.map.set(id, e); S.entries.unshift(e); S.total++;
+  if (S.entries.length > MAX_ENTRIES) { const o = S.entries.pop(); S.map.delete(o.id); if (S.sel === o.id) { S.sel = null; renderDetail(); } }
+  if (Date.now() - e.time < 4000) S.newIds.add(id); // don't animate history replays
+  if (S.paused) setLive('live');
+  if (S.lastReplay && S.lastReplay.entry && S.lastReplay.entry.id === id) renderReplayResult();
+  scheduleRender();
+}
+
+/* ============================== waterfall list ============================== */
+function visibleEntries(){
+  const fl = S.filter, q = fl.q.toLowerCase();
+  return S.entries.filter(e => {
+    if (S.paused && e.id > S.pauseId) return false;
+    if (fl.method !== 'ALL') {
+      if (fl.method === 'OTHER') { if (['GET','POST','PUT','PATCH','DELETE'].includes(e.method)) return false; }
+      else if (e.method !== fl.method) return false;
+    }
+    if (fl.status !== 'ALL') {
+      if (fl.status === 'ERR') { if (!(e.error || !e.status || e.status >= 500)) return false; }
+      else if (!e.status || Math.floor(e.status / 100) + 'xx' !== fl.status) return false;
+    }
+    if (q) {
+      const hay = (e.method + ' ' + e.url + ' ' + e.host + ' ' + e.status + ' ' + e.statusText + ' ' + e.remote + (e.replay ? ' replay' : '') + (e.error ? ' ' + e.error : '')).toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+}
+function rowHtml(e, scale, isNew){
+  const qi = e.url.indexOf('?');
+  const p = qi < 0 ? esc(e.url) : esc(e.url.slice(0, qi)) + '<span class="q">' + esc(e.url.slice(qi)) + '</span>';
+  const lw = e.latency > 0 ? Math.max(4, Math.min(100, Math.log1p(e.latency) / scale * 100)) : 0;
+  let tags = '';
+  if (e.replay) tags += '<span class="tag tag-replay">REPLAY</span>';
+  if (e.upgraded) tags += '<span class="tag tag-ws">WS</span>';
+  if (e.error && e.status) tags += '<span class="tag tag-err" title="' + esc(e.error) + '">!</span>';
+  const sel = e.id === S.sel;
+  return '<div class="row' + (sel ? ' sel' : '') + (isNew ? ' new' : '') + '" data-id="' + e.id + '" role="option" aria-selected="' + sel + '">' +
+    '<span><span class="' + methodClass(e.method) + '">' + esc(e.method) + '</span></span>' +
+    '<span class="c-p"><span class="path" title="' + esc(e.method + ' ' + e.url) + '">' + p + '</span>' + tags + '</span>' +
+    '<span><span class="' + statusClass(e) + '" title="' + esc(e.statusText || e.error) + '">' + statusLabel(e) + '</span></span>' +
+    '<span class="c-l"><span class="lbar"><i class="l-' + latClass(e.latency) + '" style="width:' + lw.toFixed(1) + '%"></i></span><span class="lv">' + (e.latency ? fmtDur(e.latency) : '—') + '</span></span>' +
+    '<span class="c-t" title="' + esc(new Date(e.time).toLocaleString()) + '">' + fmtClock(e.time) + '</span></div>';
+}
+function emptyList(){
+  const st = S.status, total = S.entries.length;
+  if (total && S.paused && !S.entries.some(e => e.id <= S.pauseId))
+    return '<div class="empty"><div class="e-ill">' + I.pause + '</div><b>Stream paused</b><p>New requests are buffered. Resume to see them.</p></div>';
+  if (total) return '<div class="empty"><div class="e-ill">' + I.filter + '</div><b>No requests match your filters</b><p>' + total + ' captured request' + (total === 1 ? '' : 's') + ' hidden by the current filter.</p><button class="btn btn-sm" type="button" data-act="reset-filters">Reset filters</button></div>';
+  if (S.backendUp === false) return '<div class="empty"><div class="e-ill">' + I.off + '</div><b>Local agent offline</b><p>Start <code>snaptunnel.exe</code> — this page reconnects automatically.</p></div>';
+  if (st && st.connected) return '<div class="empty"><div class="e-ill pulse">' + I.radar + '</div><b>Listening for traffic</b><p>Send a request to <code>' + esc(st.publicUrl) + '</code> and it will stream in here live.</p></div>';
+  if (S.running || S.starting) return '<div class="empty"><div class="e-ill pulse">' + I.radar + '</div><b>Waiting for the tunnel</b><p>Requests appear here as soon as the relay link is up.</p></div>';
+  return '<div class="empty"><div class="e-ill">' + I.plug + '</div><b>No traffic yet</b><p>Start a tunnel to your local port, then every HTTP request through it is captured here with full headers, bodies and timing.</p><button class="btn btn-sm" type="button" data-act="focus-port">' + I.arrow + 'Configure tunnel</button></div>';
+}
+function scheduleRender(){ if (S.renderQueued) return; S.renderQueued = true; requestAnimationFrame(renderList); }
+function renderList(){
+  S.renderQueued = false;
+  const L = $('list'), vis = visibleEntries(), total = S.entries.length;
+  $('cnt').textContent = vis.length === total ? total.toLocaleString() : vis.length.toLocaleString() + ' / ' + total.toLocaleString();
+  if (!vis.length) { L.innerHTML = emptyList(); S.newIds.clear(); return; }
+  const first = L.querySelector('.row'), firstId = first ? first.dataset.id : null, st0 = L.scrollTop;
+  let maxLat = 250; for (const e of vis) if (e.latency > maxLat) maxLat = e.latency;
+  const scale = Math.log1p(maxLat);
+  L.innerHTML = vis.map(e => rowHtml(e, scale, S.newIds.has(e.id))).join('');
+  S.newIds.clear();
+  if (st0 > 2 && firstId) { const old = L.querySelector('.row[data-id="' + firstId + '"]'); if (old) L.scrollTop = st0 + old.offsetTop; }
+  if (S.paused) setLive($('live').dataset.state === 'down' ? 'down' : 'live');
+}
+function renderPause(){
+  $('pauseBtn').innerHTML = S.paused ? I.play + 'Resume' : I.pause + 'Pause';
+  $('pauseBtn').classList.toggle('on', S.paused);
+  setLive($('live').dataset.state === 'down' ? 'down' : $('live').dataset.state === 'connecting' ? 'connecting' : 'live');
+}
+function select(id, scroll){
+  if (!S.map.has(id)) return;
+  const prev = S.sel; S.sel = id;
+  const L = $('list');
+  if (prev != null) { const o = L.querySelector('.row[data-id="' + prev + '"]'); if (o) { o.classList.remove('sel'); o.setAttribute('aria-selected', 'false'); } }
+  const n = L.querySelector('.row[data-id="' + id + '"]');
+  if (n) { n.classList.add('sel'); n.setAttribute('aria-selected', 'true'); if (scroll !== false) revealRow(L, n); }
+  renderDetail();
+  if (isDrawerOpen()) fillReplay(S.map.get(id));
+}
+function revealRow(L, n){ // scroll only the list, never the page
+  const top = n.offsetTop, bot = top + n.offsetHeight;
+  if (top < L.scrollTop) L.scrollTop = top;
+  else if (bot > L.scrollTop + L.clientHeight) L.scrollTop = bot - L.clientHeight;
+}
+function step(dir){
+  const v = visibleEntries(); if (!v.length) return;
+  let i = v.findIndex(e => e.id === S.sel);
+  i = i < 0 ? 0 : Math.max(0, Math.min(v.length - 1, i + dir));
+  select(v[i].id, true);
+}
+
+/* ============================== detail view ============================== */
+function hlJSON(src){
+  const re = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false)\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\],]/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(src))) {
+    out += esc(src.slice(last, m.index));
+    const t = m[0];
+    if (m[1]) out += m[2] ? '<span class="j-k">' + esc(m[1]) + '</span>' + m[2] : '<span class="j-s">' + esc(m[1]) + '</span>';
+    else if (m[3]) out += '<span class="j-b">' + t + '</span>';
+    else if (t === 'null') out += '<span class="j-z">null</span>';
+    else if (t.length === 1 && '{}[],'.indexOf(t) >= 0) out += '<span class="j-p">' + t + '</span>';
+    else out += '<span class="j-n">' + t + '</span>';
+    last = re.lastIndex;
+  }
+  return out + esc(src.slice(last));
+}
+function detectKind(body, hdrs, bin){
+  const ct = (hv(hdrs, 'content-type') || '').toLowerCase();
+  if (bin) return { type: 'binary', label: 'BINARY' };
+  const t = body.trim();
+  if (/json/.test(ct) || /^[\[{]/.test(t)) {
+    try { return { type: 'json', label: 'JSON', pretty: JSON.stringify(JSON.parse(t), null, 2) }; }
+    catch (e) { if (/json/.test(ct)) return { type: 'text', label: 'JSON', note: 'Not valid JSON (possibly truncated) — showing raw' }; }
+  }
+  if (/x-www-form-urlencoded/.test(ct)) return { type: 'form', label: 'FORM' };
+  if (/html/.test(ct)) return { type: 'text', label: 'HTML' };
+  if (/xml/.test(ct)) return { type: 'text', label: 'XML' };
+  if (/javascript|ecmascript/.test(ct)) return { type: 'text', label: 'JS' };
+  if (/css/.test(ct)) return { type: 'text', label: 'CSS' };
+  if (/multipart/.test(ct)) return { type: 'text', label: 'MULTIPART' };
+  return { type: 'text', label: ct ? (ct.split(';')[0].split('/').pop() || 'TEXT').toUpperCase().slice(0, 14) : 'TEXT' };
+}
+function kindOf(e, side){
+  if (!e._kind[side]) e._kind[side] = side === 'req' ? detectKind(e.reqBody, e.reqH, e.reqBin) : detectKind(e.resBody, e.resH, e.resBin);
+  return e._kind[side];
+}
+function kvTable(pairs, cls){
+  return '<div class="kv' + (cls ? ' ' + cls : '') + '">' + pairs.map(p => '<div class="k">' + esc(p[0]) + '</div><div class="v">' + (p[2] ? p[1] : esc(p[1])) + '</div>').join('') + '</div>';
+}
+function formPairs(s){ const out = []; try { new URLSearchParams(s).forEach((v, k) => out.push([k, v])); } catch (e) {} return out; }
+function emptyMini(title, sub){ return '<div class="empty-mini"><b>' + esc(title) + '</b>' + (sub ? esc(sub) : '') + '</div>'; }
+function segHtml(key, mode){
+  return '<div class="seg seg-xs">' + ['pretty', 'raw'].map(v => '<button type="button" data-act="bv" data-key="' + key + '" data-v="' + v + '" class="' + (mode === v ? 'on' : '') + '">' + (v === 'pretty' ? 'Pretty' : 'Raw') + '</button>').join('') + '</div>';
+}
+function bodySource(key){
+  if (key === 'rp') { const x = S.lastReplay && S.lastReplay.entry; return x ? { e: x, side: 'res' } : null; }
+  const e = cur(); return e ? { e: e, side: key } : null;
+}
+function bodyBlock(key){
+  const src = bodySource(key); if (!src) return '';
+  const e = src.e, req = src.side === 'req';
+  const body = req ? e.reqBody : e.resBody, size = req ? e.reqSize : e.resSize, trunc = req ? e.reqTrunc : e.resTrunc, bin = req ? e.reqBin : e.resBin;
+  if (!body && !size) {
+    if (!req && e.upgraded) return emptyMini('Connection upgraded', 'Switched to ' + (hv(e.resH, 'upgrade') || 'another protocol') + ' — frames after the 101 are forwarded but not captured.');
+    if (!req && e.error && !e.status) return emptyMini('No response received', e.error);
+    return emptyMini('No ' + (req ? 'request' : 'response') + ' body', '');
+  }
+  const k = kindOf(e, src.side), pretty = k.type === 'json' || k.type === 'form', mode = pretty ? S.bodyView[key] : 'raw';
+  let notes = '';
+  if (trunc) notes += '<span class="bnote warn">' + I.alert + 'Truncated preview of ' + fmtBytes(size) + '</span>';
+  if (bin) notes += '<span class="bnote">' + I.info + 'Binary · lossy UTF-8 preview (first 4 KB)</span>';
+  if (!req && e.decodedFrom) notes += '<span class="tag tag-gz">GUNZIPPED</span>';
+  if (k.note) notes += '<span class="bnote warn">' + I.alert + esc(k.note) + '</span>';
+  let content;
+  if (mode === 'pretty' && k.type === 'json') content = '<pre class="code">' + hlJSON(k.pretty) + '</pre>';
+  else if (mode === 'pretty' && k.type === 'form') { const fp = formPairs(body); content = fp.length ? kvTable(fp, 'hdr') : '<pre class="code">' + esc(body) + '</pre>'; }
+  else content = '<pre class="code' + (bin ? ' bin' : '') + '">' + esc(body) + '</pre>';
+  return '<div class="btool"><span class="ftag">' + esc(k.label) + '</span><span class="bsize">' + fmtBytes(size || body.length) + '</span>' + notes +
+    '<span class="grow"></span>' + (pretty ? segHtml(key, mode) : '') +
+    '<button class="btn btn-xs" type="button" data-act="copy-body" data-key="' + key + '">' + I.copy + 'Copy</button></div>' + content;
+}
+function headersBlock(pairs, which){
+  if (!pairs.length) return emptyMini('No headers captured', '');
+  return '<div class="btool"><span class="bsize">' + pairs.length + ' header' + (pairs.length === 1 ? '' : 's') + '</span><span class="grow"></span>' +
+    '<button class="btn btn-xs" type="button" data-act="copy-headers" data-which="' + which + '">' + I.copy + 'Copy</button></div>' + kvTable(pairs, 'hdr');
+}
+function fullUrl(e){
+  if (/^https?:\/\//i.test(e.url)) return e.url;
+  const host = e.host || ('127.0.0.1:' + replayPort());
+  return 'http://' + host + (e.url.charAt(0) === '/' ? '' : '/') + e.url;
+}
+function overview(e){
+  const total = Math.max(e.latency, e.ttfb, 0.001), wait = Math.min(e.ttfb, total), dl = Math.max(0, total - wait);
+  const timing = e.latency || e.ttfb ?
+    '<div class="timing"><div class="tbar"><i class="w" style="width:' + (wait / total * 100).toFixed(2) + '%"></i><i class="d" style="width:' + (dl / total * 100).toFixed(2) + '%"></i></div>' +
+    '<div class="tleg"><span><i style="background:var(--accent)"></i>Waiting (TTFB) <b>' + fmtDur(wait) + '</b></span><span><i style="background:var(--text-3)"></i>Content download <b>' + fmtDur(dl) + '</b></span><span>Total <b class="t-' + latClass(e.latency) + '">' + fmtDur(e.latency) + '</b></span></div></div>'
+    : emptyMini('No timing data', e.error || '');
+  const gen = [
+    ['Request URL', esc(fullUrl(e)), true],
+    ['Method', e.method],
+    ['Status', e.status ? e.status + ' ' + (e.statusText || '') : (e.error ? 'no response' : '—')],
+    ['Protocol', e.proto || '—'],
+    ['Host', e.host || '—'],
+    ['Remote address', e.remote || '—'],
+    ['Received', new Date(e.time).toLocaleString() + ' (' + fmtClock(e.time, true) + ')'],
+    ['Request body', fmtBytes(e.reqSize) + (e.reqTrunc ? ' · truncated preview' : '') + (e.reqBin ? ' · binary' : '')],
+    ['Response body', fmtBytes(e.resSize) + (e.decodedFrom ? ' · ' + e.decodedFrom + ' (decoded for preview)' : '') + (e.resTrunc ? ' · truncated preview' : '') + (e.resBin ? ' · binary' : '')],
+    ['Entry', '#' + e.id + (e.replay ? ' · replay' : '') + (e.upgraded ? ' · protocol upgrade' : '')]
+  ];
+  const qp = e.query ? formPairs(e.query) : [];
+  return '<div class="sec"><div class="sec-h"><h4>Timing</h4></div>' + timing + '</div>' +
+    '<div class="sec"><div class="sec-h"><h4>General</h4><span class="grow"></span><button class="btn btn-xs" type="button" data-act="copy-url">' + I.copy + 'Copy URL</button></div>' + kvTable(gen) + '</div>' +
+    (qp.length ? '<div class="sec"><div class="sec-h"><h4>Query parameters</h4><span class="count">' + qp.length + '</span></div>' + kvTable(qp, 'hdr') + '</div>' : '');
+}
+function tabBody(e){
+  switch (S.tab) {
+    case 'reqh': return headersBlock(e.reqH, 'req');
+    case 'reqb': return bodyBlock('req');
+    case 'resh': return headersBlock(e.resH, 'res');
+    case 'resb': return bodyBlock('res');
+    default: return overview(e);
+  }
+}
+function emptyDetail(){
+  return '<div class="empty"><div class="e-ill">' + I.cursor + '</div><b>No request selected</b><p>Pick a request in the list, or press <kbd>↓</kbd>, to inspect headers, bodies and timing, copy it as cURL, or edit and replay it.</p></div>';
+}
+function renderDetail(){
+  const e = cur(), D = $('detail');
+  $('curlBtn').disabled = $('curlMenuBtn').disabled = $('replayBtn').disabled = !e;
+  if (!e) { D.innerHTML = emptyDetail(); D.dataset.id = ''; closeDrawer(); return; }
+  const prev = D.querySelector('.view'), keep = prev && D.dataset.id === String(e.id) && D.dataset.tab === S.tab ? prev.scrollTop : 0;
+  D.dataset.id = e.id; D.dataset.tab = S.tab;
+  const qi = e.url.indexOf('?');
+  const urlHtml = '<span class="h">' + esc(e.host) + '</span>' + (qi < 0 ? esc(e.url) : esc(e.url.slice(0, qi)) + '<span class="q">' + esc(e.url.slice(qi)) + '</span>');
+  const tabs = [['overview', 'Overview', ''], ['reqh', 'Request headers', e.reqH.length], ['reqb', 'Request body', e.reqSize ? fmtBytes(e.reqSize) : ''], ['resh', 'Response headers', e.resH.length], ['resb', 'Response body', e.resSize ? fmtBytes(e.resSize) : '']];
+  D.innerHTML =
+    '<div class="sum"><div class="sum-top"><span class="' + methodClass(e.method) + '">' + esc(e.method) + '</span><span class="sum-url" title="' + esc(fullUrl(e)) + '">' + urlHtml + '</span></div>' +
+    '<div class="sum-meta"><span class="' + statusClass(e) + '">' + statusLabel(e) + '</span>' + (e.statusText ? '<span class="st-text">' + esc(e.statusText) + '</span>' : '') +
+    '<span class="meta"><small>Total</small><span class="t-' + latClass(e.latency) + '">' + (e.latency ? fmtDur(e.latency) : '—') + '</span></span>' +
+    '<span class="meta"><small>TTFB</small>' + (e.ttfb ? fmtDur(e.ttfb) : '—') + '</span>' +
+    '<span class="meta"><small>Size</small>' + fmtBytes(e.resSize) + '</span>' +
+    '<span class="meta"><small>At</small>' + fmtClock(e.time, true) + '</span>' +
+    (e.replay ? '<span class="tag tag-replay">REPLAY</span>' : '') + (e.upgraded ? '<span class="tag tag-ws">UPGRADED</span>' : '') + '</div></div>' +
+    (e.error ? '<div class="callout">' + I.alert + '<span>' + esc(e.error) + '</span></div>' : '') +
+    '<div class="tabs" role="tablist">' + tabs.map(t => '<button type="button" role="tab" class="tab' + (S.tab === t[0] ? ' on' : '') + '" data-act="tab" data-tab="' + t[0] + '" aria-selected="' + (S.tab === t[0]) + '">' + t[1] + (t[2] !== '' && t[2] !== 0 ? '<em>' + t[2] + '</em>' : '') + '</button>').join('') + '</div>' +
+    '<div class="view" id="view">' + tabBody(e) + '</div>';
+  if (keep) $('view').scrollTop = keep;
+}
+
+/* ============================== Copy as cURL ============================== */
+function qSh(s){ return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+function qWin(s){ // same escaping strategy as Chrome DevTools "Copy as cURL (cmd)"
+  return '^"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[^a-zA-Z0-9\s_\-:=+~'\/.',?;()*`]/g, '^$&').replace(/%(?=[a-zA-Z0-9_])/g, '%^').replace(/\r?\n/g, '^\n\n') + '^"';
+}
+function buildCurl(e, flavor){
+  const win = flavor === 'cmd', q = win ? qWin : qSh;
+  const base = e.replay ? '127.0.0.1:' + replayPort() : (e.host || '127.0.0.1:' + replayPort());
+  const url = /^https?:\/\//i.test(e.url) ? e.url : 'http://' + base + (e.url.charAt(0) === '/' ? '' : '/') + e.url;
+  const parts = [win ? 'curl.exe' : 'curl', q(url)];
+  const hasBody = e.reqBody !== '';
+  if (e.method === 'HEAD') parts.push('--head');
+  else if (!(e.method === 'GET' && !hasBody) && !(e.method === 'POST' && hasBody)) parts.push('-X ' + e.method);
+  const skip = { 'content-length': 1, 'transfer-encoding': 1, 'connection': 1 };
+  let gz = false;
+  e.reqH.forEach(p => {
+    const lk = p[0].toLowerCase();
+    if (skip[lk]) return;
+    if (lk === 'host' && p[1] === base) return;
+    if (lk === 'accept-encoding' && /gzip|deflate|br/.test(p[1])) gz = true;
+    parts.push('-H ' + q(p[0] + ': ' + p[1]));
+  });
+  if (gz) parts.push('--compressed');
+  if (hasBody) parts.push('--data-raw ' + q(e.reqBody));
+  return parts.join(win ? ' ^\n  ' : ' \\\n  ');
+}
+async function copyCurl(flavor){
+  const e = cur(); if (!e) return;
+  flavor = flavor || S.curl;
+  const ok = await copyText(buildCurl(e, flavor));
+  if (!ok) return toast('Copy failed', 'err');
+  const warn = e.reqTrunc ? ' · body was truncated in capture' : e.reqBin ? ' · binary body is a lossy preview' : '';
+  toast('Copied as cURL (' + (flavor === 'cmd' ? 'Windows cmd' : 'bash') + ')' + warn, warn ? 'warn' : 'ok', warn ? 4000 : 2000);
+  const lbl = $('curlLbl'); lbl.textContent = 'Copied'; clearTimeout(copyCurl.t); copyCurl.t = setTimeout(() => { lbl.textContent = 'Copy as cURL'; }, 1400);
+}
+function renderCurlMenu(){ $('curlMenu').querySelectorAll('[data-flavor]').forEach(b => b.classList.toggle('cur', b.dataset.flavor === S.curl)); }
+function toggleMenu(open){
+  const m = $('curlMenu'), o = open == null ? !m.classList.contains('open') : open;
+  m.classList.toggle('open', o); $('curlMenuBtn').setAttribute('aria-expanded', o);
+}
+
+/* ============================== Edit & Replay ============================== */
+const isDrawerOpen = () => $('drawer').classList.contains('open');
+function replayPort(){
+  const st = S.status;
+  if (st && st.localPort) return st.localPort;
+  const p = parseInt($('port').value, 10); return p > 0 && p < 65536 ? p : 0;
+}
+function fillReplay(e){
+  if (!e) return;
+  S.rpFor = e.id;
+  $('rpMethod').value = e.method;
+  $('rpPath').value = e.url;
+  $('rpHeaders').value = e.reqH.map(p => p[0] + ': ' + p[1]).join('\n');
+  $('rpBody').value = e.reqBody;
+  $('rpSrc').textContent = 'from #' + e.id + ' · ' + e.method + ' ' + e.url;
+  S.lastReplay = null; renderReplayResult(); updateRpMeta();
+}
+function updateRpMeta(){
+  const n = parseHeaderLines($('rpHeaders').value);
+  $('rpHdrCount').textContent = n.count + ' header' + (n.count === 1 ? '' : 's') + (n.bad.length ? ' · ' + n.bad.length + ' invalid' : '');
+  const p = replayPort();
+  $('rpTarget').textContent = p ? 'http://127.0.0.1:' + p : 'no local port set';
+}
+function openDrawer(){
+  const e = cur(); if (!e) return;
+  if (S.rpFor !== e.id) fillReplay(e); else updateRpMeta();
+  const d = $('drawer'); d.classList.add('open'); d.setAttribute('aria-hidden', 'false');
+  $('replayBtn').classList.add('on');
+  setTimeout(() => $('rpPath').focus({ preventScroll: true }), 60);
+}
+function closeDrawer(){
+  const d = $('drawer'); if (!d.classList.contains('open')) return;
+  d.classList.remove('open'); d.setAttribute('aria-hidden', 'true');
+  $('replayBtn').classList.remove('on');
+  if (d.contains(document.activeElement)) $('list').focus({ preventScroll: true });
+}
+function parseHeaderLines(text){
+  const headers = {}, bad = []; let count = 0;
+  String(text || '').split(/\r?\n/).forEach((l, i) => {
+    if (!l.trim()) return;
+    const c = l.indexOf(':');
+    const k = c > 0 ? l.slice(0, c).trim() : '';
+    if (!k || !TOKEN_RE.test(k)) { bad.push(i + 1); return; }
+    (headers[k] = headers[k] || []).push(l.slice(c + 1).trim()); count++;
+  });
+  return { headers: headers, bad: bad, count: count };
+}
+function renderSendBtn(){ $('rpSend').innerHTML = S.replaying ? I.spin + 'Sending' : I.send + 'Send request'; $('rpSend').disabled = S.replaying; }
+async function sendReplay(){
+  if (S.replaying) return;
+  const method = ($('rpMethod').value.trim() || 'GET').toUpperCase();
+  if (!TOKEN_RE.test(method)) return invalid('rpMethod', 'Invalid HTTP method');
+  const path = $('rpPath').value.trim() || '/';
+  if (/\s/.test(path)) return invalid('rpPath', 'Path must not contain whitespace — percent-encode it');
+  const h = parseHeaderLines($('rpHeaders').value);
+  if (h.bad.length) return invalid('rpHeaders', 'Header line ' + h.bad.join(', ') + ' is not a valid "Key: Value" pair');
+  const payload = { method: method, path: path, headers: h.headers, body: $('rpBody').value };
+  if (!(S.status && S.status.localPort)) { const p = replayPort(); if (p) payload.localPort = p; }
+  S.replaying = true; renderSendBtn();
+  try {
+    const r = await api(API.REPLAY, { method: 'POST', body: payload, timeout: 65000 });
+    if (r.data && r.data.id != null) {
+      const e = norm(r.data); S.lastReplay = { entry: e };
+      if (e.error && !e.status) toast('Replay failed: ' + e.error, 'err');
+      else if (e.error) toast('Replay → ' + e.status + ' with error: ' + e.error, 'warn', 4000);
+      else toast('Replay → ' + e.status + ' ' + (e.statusText || '') + ' in ' + fmtDur(e.latency), e.status >= 500 ? 'warn' : 'ok');
+      S.rpTab = 'body';
+    } else {
+      const msg = (r.data && r.data.error) || ('HTTP ' + r.status);
+      S.lastReplay = { error: msg }; toast('Replay rejected: ' + msg, 'err');
+    }
+  } catch (err) {
+    S.lastReplay = { error: err.name === 'AbortError' ? 'Timed out after 65 s' : 'Local agent unreachable: ' + err.message };
+    toast('Replay failed: ' + S.lastReplay.error, 'err');
+  } finally {
+    S.replaying = false; renderSendBtn(); renderReplayResult();
+  }
+}
+function renderReplayResult(){
+  const box = $('rpResult'), x = S.lastReplay;
+  if (!x) { box.innerHTML = ''; return; }
+  if (!x.entry) { box.innerHTML = '<div class="rp-res"><div class="rp-res-h"><b>Replay response</b><span class="sp sp-err">ERR</span></div><div class="rp-err">' + esc(x.error) + '</div></div>'; return; }
+  const e = x.entry;
+  const head = '<div class="rp-res-h"><b>Replay response</b><span class="' + statusClass(e) + '">' + statusLabel(e) + '</span>' + (e.statusText ? '<span class="st-text">' + esc(e.statusText) + '</span>' : '') +
+    '<span class="meta"><small>Total</small><span class="t-' + latClass(e.latency) + '">' + fmtDur(e.latency) + '</span></span><span class="meta"><small>TTFB</small>' + fmtDur(e.ttfb) + '</span><span class="meta"><small>Size</small>' + fmtBytes(e.resSize) + '</span>' +
+    '<span class="grow"></span>' + (S.map.has(e.id) ? '<button class="btn btn-xs" type="button" data-act="inspect" data-id="' + e.id + '">Inspect #' + e.id + I.arrow + '</button>' : '') + '</div>';
+  const err = e.error ? '<div class="callout" style="margin:8px 12px 0">' + I.alert + '<span>' + esc(e.error) + '</span></div>' : '';
+  const tabs = '<div class="tabs">' + [['body', 'Body', e.resSize ? fmtBytes(e.resSize) : ''], ['headers', 'Headers', e.resH.length]].map(t => '<button type="button" class="tab' + (S.rpTab === t[0] ? ' on' : '') + '" data-act="rptab" data-tab="' + t[0] + '">' + t[1] + (t[2] ? '<em>' + t[2] + '</em>' : '') + '</button>').join('') + '</div>';
+  box.innerHTML = '<div class="rp-res">' + head + err + tabs + '<div class="view">' + (S.rpTab === 'headers' ? headersBlock(e.resH, 'rp') : bodyBlock('rp')) + '</div></div>';
+}
+function formatRpBody(){
+  const ta = $('rpBody');
+  try { ta.value = JSON.stringify(JSON.parse(ta.value), null, 2); toast('Body formatted', 'ok', 1200); }
+  catch (e) { toast('Body is not valid JSON', 'err'); }
+}
+
+/* ============================== actions (event delegation) ============================== */
+async function onAction(btn){
+  const act = btn.dataset.act;
+  if (act === 'tab') { S.tab = btn.dataset.tab; renderDetail(); }
+  else if (act === 'bv') { S.bodyView[btn.dataset.key] = btn.dataset.v; btn.dataset.key === 'rp' ? renderReplayResult() : renderDetail(); }
+  else if (act === 'rptab') { S.rpTab = btn.dataset.tab; renderReplayResult(); }
+  else if (act === 'copy-body') {
+    const src = bodySource(btn.dataset.key); if (!src) return;
+    const e = src.e, side = src.side, k = kindOf(e, side), body = side === 'req' ? e.reqBody : e.resBody;
+    const txt = k.type === 'json' && S.bodyView[btn.dataset.key] === 'pretty' ? k.pretty : body;
+    toast(await copyText(txt) ? 'Body copied' : 'Copy failed', 'ok');
+  }
+  else if (act === 'copy-headers') {
+    const w = btn.dataset.which, e = w === 'rp' ? S.lastReplay && S.lastReplay.entry : cur(); if (!e) return;
+    const pairs = w === 'req' ? e.reqH : e.resH;
+    toast(await copyText(pairs.map(p => p[0] + ': ' + p[1]).join('\n')) ? 'Headers copied' : 'Copy failed', 'ok');
+  }
+  else if (act === 'copy-url') { const e = cur(); if (e) toast(await copyText(fullUrl(e)) ? 'URL copied' : 'Copy failed', 'ok'); }
+  else if (act === 'inspect') { const id = Number(btn.dataset.id); closeDrawer(); if (S.paused) togglePause(); S.filter = { method: 'ALL', status: 'ALL', q: '' }; syncFilters(); renderList(); select(id, true); }
+  else if (act === 'reset-filters') { S.filter = { method: 'ALL', status: 'ALL', q: '' }; syncFilters(); scheduleRender(); }
+  else if (act === 'focus-port') { $('port').focus(); $('port').select(); }
+}
+function syncFilters(){
+  $('q').value = S.filter.q; $('statusSel').value = S.filter.status;
+  $('methodChips').querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.m === S.filter.method));
+}
+function togglePause(){
+  S.paused = !S.paused;
+  if (S.paused) S.pauseId = S.lastId; else { const now = Date.now(); S.entries.forEach(e => { if (e.id > S.pauseId && now - e.time < 4000) S.newIds.add(e.id); }); }
+  renderPause(); scheduleRender();
+}
+
+/* ============================== wiring ============================== */
+function init(){
+  $('port').value = ls.get('mt.port', '3000');
+  $('sub').value = ls.get('mt.sub', 'demo');
+  // The relay field is filled from the agent's first status (the ACTIVE relay), never from the
+  // browser: a remembered address could be a stale LAN IP, which would hide This PC / Local Wi-Fi.
+  try { localStorage.removeItem('mt.relay'); Object.keys(localStorage).filter(k => k.indexOf('mt.certfp.') === 0).forEach(k => localStorage.removeItem(k)); } catch (e) {}
+  $('relay').value = '';
+  setSrc(ls.get('mt.src', 'port'), true); setScope(ls.get('mt.scope', 'local'), true);
+  $('srcSeg').addEventListener('click', ev => { const b = ev.target.closest('button'); if (b && !b.disabled) setSrc(b.dataset.src); });
+  $('netSeg').addEventListener('click', ev => { const b = ev.target.closest('button'); if (b && !b.disabled) setScope(b.dataset.scope); });
+  $('browseBtn').addEventListener('click', browse);
+  $('quitBtn').addEventListener('click', quitApp);
+  // Closing the tab while a tunnel is live: the browser asks first. Without a
+  // live tunnel, Snap Tunnel exits on its own shortly after the last tab closes.
+  window.addEventListener('beforeunload', ev => { if ((S.running || S.starting) && !S.quit) { ev.preventDefault(); ev.returnValue = ''; } });
+  $('path').addEventListener('input', () => { ls.set('mt.path.' + S.src, $('path').value); renderUrl(); });
+  $('lanSel').addEventListener('change', () => ls.set('mt.lan', $('lanSel').value));
+  $('pairBtn').addEventListener('click', applyPair);
+  $('pair').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); applyPair(); } });
+  $('qrBtn').addEventListener('click', ev => { ev.stopPropagation(); toggleQr(); });
+  $('qrImg').addEventListener('error', () => { if (S.qrOpen) toast('QR code unavailable: the tunnel is not connected', 'err'); });
+  $('relay').addEventListener('input', () => { expandRemoteIfNeeded(); renderAuthHint(); renderNet(); renderRemote(); });
+  $('remoteToggle').addEventListener('click', () => setRemoteOpen(!S.remoteOpen));
+  $('resetLocalBtn').addEventListener('click', resetToLocal);
+  $('forgetBtn').addEventListener('click', forgetSaved);
+  $('tokEye').addEventListener('click', () => {
+    const t = $('token'), show = t.type === 'password';
+    t.type = show ? 'text' : 'password';
+    $('tokEye').textContent = show ? 'Hide' : 'Show';
+    $('tokEye').setAttribute('aria-pressed', String(show));
+    $('tokEye').setAttribute('aria-label', show ? 'Hide token' : 'Show token');
+  });
+
+  $('toggleBtn').addEventListener('click', toggleTunnel);
+  ['port', 'path', 'sub', 'relay', 'token', 'certfp'].forEach(id => $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter' && !S.running && !S.starting) startTunnel(); }));
+  $('sub').addEventListener('input', ev => { const v = ev.target.value.toLowerCase(); if (v !== ev.target.value) ev.target.value = v; });
+  $('copyBtn').addEventListener('click', copyUrl);
+  $('pubUrl').addEventListener('click', copyUrl);
+  $('bannerClose').addEventListener('click', () => { S.dismissedErr = $('banner').dataset.key; $('banner').hidden = true; });
+
+  $('clearBtn').addEventListener('click', () => {
+    const n = S.entries.length; S.entries = []; S.map.clear(); S.sel = null; S.total = 0; S.paused = false;
+    renderPause(); renderDetail(); scheduleRender(); renderMetrics();
+    toast(n ? 'Cleared ' + n + ' request' + (n === 1 ? '' : 's') : 'Nothing to clear', 'info', 1500);
+  });
+  $('pauseBtn').addEventListener('click', togglePause);
+  $('q').addEventListener('input', ev => { S.filter.q = ev.target.value.trim(); scheduleRender(); });
+  $('statusSel').addEventListener('change', ev => { S.filter.status = ev.target.value; scheduleRender(); });
+  $('methodChips').addEventListener('click', ev => { const c = ev.target.closest('.chip'); if (!c) return; S.filter.method = c.dataset.m; syncFilters(); scheduleRender(); });
+  $('list').addEventListener('click', ev => { const r = ev.target.closest('.row'); if (r) select(Number(r.dataset.id), false); });
+
+  $('curlBtn').addEventListener('click', () => copyCurl());
+  $('curlMenuBtn').addEventListener('click', ev => { ev.stopPropagation(); toggleMenu(); });
+  $('curlMenu').addEventListener('click', ev => {
+    const b = ev.target.closest('[data-flavor]'); if (!b) return;
+    S.curl = b.dataset.flavor; ls.set('mt.curl', S.curl); renderCurlMenu(); toggleMenu(false); copyCurl(S.curl);
+  });
+  document.addEventListener('click', ev => {
+    if (S.qrOpen && !ev.target.closest('#qrPop')) toggleQr(false);
+    if (!ev.target.closest('#curlSplit')) toggleMenu(false);
+    const a = ev.target.closest('[data-act]'); if (a) onAction(a);
+  });
+
+  $('replayBtn').addEventListener('click', () => { isDrawerOpen() ? closeDrawer() : openDrawer(); });
+  $('rpClose').addEventListener('click', closeDrawer);
+  $('rpReset').addEventListener('click', () => { const e = S.map.get(S.rpFor) || cur(); if (e) { fillReplay(e); toast('Reset to the captured request', 'info', 1400); } });
+  $('rpSend').addEventListener('click', sendReplay);
+  $('rpFmt').addEventListener('click', formatRpBody);
+  $('rpHeaders').addEventListener('input', updateRpMeta);
+
+  document.addEventListener('keydown', ev => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && isDrawerOpen()) { ev.preventDefault(); sendReplay(); return; }
+    if (ev.key === 'Escape') {
+      if (S.qrOpen) { toggleQr(false); return; }
+      if ($('curlMenu').classList.contains('open')) { toggleMenu(false); return; }
+      if (isDrawerOpen()) { ev.preventDefault(); closeDrawer(); return; }
+      if (isTyping()) document.activeElement.blur();
+      return;
+    }
+    if (isTyping() || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); step(ev.key === 'ArrowDown' ? 1 : -1); }
+    else if (ev.key === '/') { ev.preventDefault(); $('q').focus(); $('q').select(); }
+    else if ((ev.key === 'r' || ev.key === 'R') && cur()) { ev.preventDefault(); openDrawer(); }
+  });
+
+  defineChart('spRtt', () => [{ data: S.hist.rtt, color: '#d9915a' }], { min: 5, onHover: footRtt });
+  defineChart('spIO', () => [{ data: S.hist.rx, color: '#f0f0f0' }, { data: S.hist.tx, color: '#9d9d9d' }], { min: 1024, onHover: footIO });
+  defineChart('spReq', () => [{ data: rpsSeries(), color: '#c4c4c4' }], { min: 2, onHover: footReq });
+  defineChart('spStreams', () => [{ data: S.hist.streams, color: '#c4c4c4' }], { min: 2, onHover: footStreams });
+  if (window.ResizeObserver) { let q = false; new ResizeObserver(() => { if (q) return; q = true; requestAnimationFrame(() => { q = false; drawAll(); }); }).observe(document.querySelector('.metrics')); }
+  window.addEventListener('resize', () => requestAnimationFrame(drawAll));
+
+  renderButton(); renderUrl(); renderNet(); renderAuthHint(); renderRemote(); renderPause(); renderCurlMenu(); renderSendBtn(); renderDetail(); renderList(); renderMetrics();
+  if (S.scope === 'lan') loadLan();
+  poll();
+  connectEvents(true);
+}
+init();
+})();
+</script>
+</body>
+</html>

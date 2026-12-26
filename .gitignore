@@ -1,0 +1,39 @@
+# ---- secrets and local configuration ----
+.env
+*.env
+!.env.example
+!deploy/.env.example
+deploy/.env
+*.pem
+*.key
+*.crt
+saved-relay.json
+pairing.txt
+protected.json
+
+# ---- build output (binaries are published by the release workflow) ----
+dist/
+*.exe
+*.exe~
+/snaptunnel
+/relay
+/snaptunnel-*
+/relay-linux-*
+/relay-windows-*
+*.test
+*.out
+coverage.*
+
+# ---- logs and local reports ----
+*.log
+*.log.[0-9]
+test-report.txt
+
+# ---- editors and OS junk ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

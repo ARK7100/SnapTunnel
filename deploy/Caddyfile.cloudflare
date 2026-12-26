@@ -1,0 +1,16 @@
+# Wildcard HTTPS for *.example.org through Cloudflare DNS (ACME DNS-01), or any
+# other DNS provider that has a caddy-dns plugin (change `cloudflare` and the
+# DNS_PLUGIN build argument in docker-compose.yml accordingly).
+# DOMAIN and CLOUDFLARE_API_TOKEN (a token with Zone:DNS:Edit) come from deploy/.env.
+*.{$DOMAIN} {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+
+	reverse_proxy relay:8080 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

@@ -1,0 +1,24 @@
+# Wildcard HTTPS for *.yourname.duckdns.org (ACME DNS-01 through DuckDNS).
+# DOMAIN and DUCKDNS_API_TOKEN come from the container environment (deploy/.env).
+#
+# WILDCARD ONLY, on purpose. Do NOT combine the bare name with the wildcard in
+# one site block ("{$DOMAIN}, *.{$DOMAIN}"): both certificates need a TXT record
+# at _acme-challenge.<DOMAIN>, DuckDNS keeps a single TXT value per domain, so
+# the two challenges overwrite each other and one of them fails. Every tunnel is
+# <name>.<DOMAIN>, so the wildcard certificate is all that is needed.
+*.{$DOMAIN} {
+	tls {
+		dns duckdns {env.DUCKDNS_API_TOKEN}
+		resolvers 8.8.8.8 8.8.4.4
+	}
+
+	# Host is passed through unchanged (the relay routes on it). Both forwarding
+	# headers are SET, not appended, so a client can not smuggle its own values.
+	# Bare metal (no Docker)? Run the relay with -http-addr 127.0.0.1:8080 and
+	# change the upstream below to 127.0.0.1:8080.
+	reverse_proxy relay:8080 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

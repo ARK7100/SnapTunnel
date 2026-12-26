@@ -1,0 +1,166 @@
+name: release
+
+# Builds, tests and publishes the programs and the Docker image when a version tag is pushed.
+#   git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "gofmt needed on:"; echo "$out"; exit 1; fi
+      - run: go vet ./...
+      - run: GOOS=windows go vet ./cmd/...
+      - name: Windows GUI build links
+        run: GOOS=windows GOARCH=amd64 go build -ldflags "-H=windowsgui" -o /dev/null ./cmd/client
+      - name: Windows icon and version info (.syso) match winres.json
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+          "$(go env GOPATH)/bin/go-winres" make --in cmd/client/winres/winres.json --out cmd/client/rsrc --arch amd64
+          if [ -n "$(git status --porcelain -- cmd/client)" ]; then
+            git status --short -- cmd/client
+            echo "::error::cmd/client/rsrc_windows_amd64.syso is out of date. Regenerate it as cmd/client/winres/README.md says."
+            exit 1
+          fi
+      - run: go test -race -count=1 ./...
+      - name: shell scripts parse
+        run: |
+          bash -n deploy/entrypoint.sh deploy/azure/install-relay.sh deploy/azure/rotate-secrets.sh
+          sh -n deploy/entrypoint.sh deploy/azure/install-relay.sh deploy/azure/rotate-secrets.sh
+
+  deploy-pack:
+    # docker-compose.yml, the Azure template and its Bicep source must stay valid and in step.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config (every profile)
+        run: |
+          cp deploy/.env.example deploy/.env
+          sed -i 's/^MYTUNNEL_TOKEN=.*/MYTUNNEL_TOKEN=ci-check/' deploy/.env
+          for p in wildcard cloudflare http01 ""; do
+            COMPOSE_PROFILES="$p" docker compose -f deploy/docker-compose.yml --env-file deploy/.env config --quiet
+          done
+      - name: Caddyfile syntax (stock Caddy, DNS provider line replaced)
+        run: |
+          sed '/^[[:space:]]*tls {/,/^[[:space:]]*}/d' deploy/Caddyfile.duckdns > /tmp/Caddyfile
+          docker run --rm -e DOMAIN=example.org -v /tmp/Caddyfile:/etc/caddy/Caddyfile:ro caddy:2 \
+            caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+      - name: compile main.bicep
+        run: |
+          az bicep install
+          az bicep build --file deploy/azure/main.bicep --outfile /tmp/compiled.json
+      - name: azuredeploy.json agrees with main.bicep
+        run: |
+          jq -e . deploy/azure/azuredeploy.json >/dev/null
+          shape='{
+            parameters: (.parameters | keys),
+            outputs: (.outputs | keys),
+            resources: ([ (if (.resources|type)=="array" then .resources else (.resources|to_entries|map(.value)) end)[]
+                          | "\(.type)@\(.apiVersion)" ] | sort)
+          }'
+          jq -S "$shape" /tmp/compiled.json > /tmp/compiled.shape
+          jq -S "$shape" deploy/azure/azuredeploy.json > /tmp/committed.shape
+          if ! diff -u /tmp/committed.shape /tmp/compiled.shape; then
+            echo "::error::deploy/azure/azuredeploy.json is out of step with main.bicep. Run: az bicep build --file deploy/azure/main.bicep --outfile deploy/azure/azuredeploy.json"
+            exit 1
+          fi
+
+  build:
+    needs: [test, deploy-pack]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: cross-compile (web/index.html is embedded by //go:embed)
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          build() { # os arch cmd outfile [extra ldflags]
+            CGO_ENABLED=0 GOOS="$1" GOARCH="$2" go build -trimpath -ldflags "-s -w ${5:-}" -o "dist/$4" "./cmd/$3"
+          }
+          # The Windows client is a GUI-subsystem program: no console window pops up.
+          # It logs to %LocalAppData%\snaptunnel\snaptunnel.log and reattaches to a terminal it was started from.
+          # Its icon and version info come from cmd/client/rsrc_windows_amd64.syso (Windows/amd64 builds only).
+          build windows amd64 client snaptunnel-windows-amd64.exe "-H=windowsgui"
+          build windows amd64 relay  relay-windows-amd64.exe
+          build linux   amd64 client snaptunnel-linux-amd64
+          build linux   amd64 relay  relay-linux-amd64
+          build linux   arm64 client snaptunnel-linux-arm64
+          build linux   arm64 relay  relay-linux-arm64
+          echo "built Snap Tunnel $VERSION"
+          cp scripts/register-snaptunnel-uri.ps1 dist/
+      - name: snaptunnel-windows-amd64.exe carries the Snap Tunnel icon and version info
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+          "$(go env GOPATH)/bin/go-winres" extract --dir /tmp/winres dist/snaptunnel-windows-amd64.exe
+          test -s /tmp/winres/APP_0000.ico || { echo "::error::snaptunnel-windows-amd64.exe has no embedded icon"; exit 1; }
+          grep -q '"ProductName": "Snap Tunnel"' /tmp/winres/winres.json || { echo "::error::snaptunnel-windows-amd64.exe has no Snap Tunnel version info"; exit 1; }
+          echo "icon and version info embedded"
+      - name: checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: attach to the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=()
+          if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md"); else notes=(--generate-notes); fi
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" "${notes[@]}" --title "Snap Tunnel $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          name: dist
+          path: dist/*
+
+  docker:
+    # Optional: publishes the relay image to ghcr.io on release tags.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, deploy-pack]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: lc
+        run: echo "image=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr 'A-Z' 'a-z')-relay" >> "$GITHUB_OUTPUT"
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.lc.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

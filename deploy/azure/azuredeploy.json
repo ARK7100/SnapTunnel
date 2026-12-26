@@ -1,0 +1,373 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "hand-written equivalent of main.bicep",
+      "note": "Compile main.bicep with `az bicep build` and commit the result before publishing; CI checks the two agree structurally."
+    }
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region. Free-tier eligible VM sizes are not offered in every region: if the deployment says the size is unavailable, pick another region or size. If it fails with RequestDisallowedByAzure (common on Azure for Students), replace the default with an allowed region name in lowercase, e.g. indiasouthcentral."
+      }
+    },
+    "namePrefix": {
+      "type": "string",
+      "defaultValue": "mytunnel",
+      "minLength": 3,
+      "maxLength": 15,
+      "metadata": {
+        "description": "Prefix for the names of all resources."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B1s",
+      "metadata": {
+        "description": "VM size. Standard_B1s is the default. Standard_B2ats_v2 (AMD, x64) and Standard_B2pts_v2 (Arm: also set imageArch=arm64) are the sizes of the Azure free offer for new accounts; which size is free, and where it is available, varies by region and account."
+      }
+    },
+    "imageArch": {
+      "type": "string",
+      "defaultValue": "x64",
+      "allowedValues": [
+        "x64",
+        "arm64"
+      ],
+      "metadata": {
+        "description": "CPU architecture of the VM size: arm64 only for Arm sizes such as Standard_B2pts_v2."
+      }
+    },
+    "domain": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional. Leave BLANK for instant zero-domain mode (plain HTTP through nip.io). For trusted HTTPS enter your DuckDNS name, e.g. yourname.duckdns.org, and the DuckDNS token below."
+      }
+    },
+    "duckdnsToken": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional. DuckDNS account token; only used when \"domain\" is set. Passed to the VM through protectedSettings, never stored in the template."
+      }
+    },
+    "releaseBaseUrl": {
+      "type": "string",
+      "defaultValue": "https://github.com/ARK7100/SnapTunnel/releases/latest/download",
+      "metadata": {
+        "description": "URL of the GitHub Release that holds relay-linux-amd64, relay-linux-arm64 and SHA256SUMS.txt. Replace ARK7100/SnapTunnel with your repository (it must be public)."
+      }
+    },
+    "installScriptUrl": {
+      "type": "string",
+      "defaultValue": "https://raw.githubusercontent.com/ARK7100/SnapTunnel/main/deploy/azure/install-relay.sh",
+      "metadata": {
+        "description": "Raw URL of install-relay.sh (public repository). Replace ARK7100/SnapTunnel."
+      }
+    },
+    "tcpPort": {
+      "type": "int",
+      "defaultValue": 8081,
+      "minValue": 1,
+      "maxValue": 65535,
+      "metadata": {
+        "description": "Port of the relay's dormant raw TCP edge. Snap Tunnel serves HTTP(S) only: the installer binds it to 127.0.0.1 and no firewall rule opens it."
+      }
+    },
+    "rateLimit": {
+      "type": "int",
+      "defaultValue": 100,
+      "minValue": 0,
+      "metadata": {
+        "description": "Public requests per second allowed per client IP (0 = off)."
+      }
+    },
+    "enableSsh": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Open SSH (TCP 22) in the firewall. Default false: manage the VM with \"az vm run-command\" instead."
+      }
+    },
+    "sshSourcePrefix": {
+      "type": "string",
+      "defaultValue": "*",
+      "metadata": {
+        "description": "Source address prefix allowed to reach SSH when enableSsh is true. Use your own IP (x.x.x.x/32); * means the whole internet."
+      }
+    },
+    "sshPublicKey": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional SSH public key (ssh-ed25519 ... or ssh-rsa ...). Without one, password sign-in is used with a random password nobody knows, i.e. the VM is managed only through Azure."
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "metadata": {
+        "description": "Administrator user name of the VM."
+      }
+    },
+    "adminPassword": {
+      "type": "securestring",
+      "defaultValue": "[newGuid()]",
+      "metadata": {
+        "description": "Random by default. Only used when no sshPublicKey is given."
+      }
+    }
+  },
+  "variables": {
+    "httpsMode": "[not(empty(parameters('domain')))]",
+    "useKey": "[not(empty(parameters('sshPublicKey')))]",
+    "vmName": "[format('{0}-relay', parameters('namePrefix'))]",
+    "imageSku": "[if(equals(parameters('imageArch'), 'arm64'), '22_04-lts-arm64', '22_04-lts-gen2')]",
+    "cmdDomain": "[replace(parameters('domain'), '''', '')]",
+    "cmdRelease": "[replace(parameters('releaseBaseUrl'), '''', '')]",
+    "controlRules": [
+      {
+        "name": "allow-control-9000",
+        "properties": {
+          "priority": 100,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "9000",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*"
+        }
+      }
+    ],
+    "zeroDomainRules": [
+      {
+        "name": "allow-http-edge-8080",
+        "properties": {
+          "priority": 110,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "8080",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*"
+        }
+      }
+    ],
+    "httpsRules": [
+      {
+        "name": "allow-http-80",
+        "properties": {
+          "priority": 130,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "80",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*"
+        }
+      },
+      {
+        "name": "allow-https-443",
+        "properties": {
+          "priority": 140,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "443",
+          "sourceAddressPrefix": "*",
+          "destinationAddressPrefix": "*"
+        }
+      }
+    ],
+    "sshRules": [
+      {
+        "name": "allow-ssh-22",
+        "properties": {
+          "priority": 150,
+          "direction": "Inbound",
+          "access": "Allow",
+          "protocol": "Tcp",
+          "sourcePortRange": "*",
+          "destinationPortRange": "22",
+          "sourceAddressPrefix": "[parameters('sshSourcePrefix')]",
+          "destinationAddressPrefix": "*"
+        }
+      }
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}-nsg', parameters('namePrefix'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": "[concat(variables('controlRules'), if(variables('httpsMode'), variables('httpsRules'), variables('zeroDomainRules')), if(parameters('enableSsh'), variables('sshRules'), createArray()))]"
+      }
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}-ip', parameters('namePrefix'))]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard",
+        "tier": "Regional"
+      },
+      "properties": {
+        "publicIPAddressVersion": "IPv4",
+        "publicIPAllocationMethod": "Static"
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}-vnet', parameters('namePrefix'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/24"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "relay",
+            "properties": {
+              "addressPrefix": "10.42.0.0/26"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}-nic', parameters('namePrefix'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('namePrefix')))]"
+        },
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[format('{0}/subnets/relay', resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('namePrefix'))))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('namePrefix')))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('namePrefix')))]",
+        "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('namePrefix')))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('namePrefix')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('vmName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical",
+            "offer": "0001-com-ubuntu-server-jammy",
+            "sku": "[variables('imageSku')]",
+            "version": "latest"
+          },
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "osProfile": {
+          "computerName": "[variables('vmName')]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": "[variables('useKey')]",
+            "ssh": "[if(variables('useKey'), createObject('publicKeys', createArray(createObject('path', format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername')), 'keyData', parameters('sshPublicKey')))), null())]"
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('namePrefix')))]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('namePrefix')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines/extensions",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}/{1}', variables('vmName'), 'install-relay')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "publisher": "Microsoft.Azure.Extensions",
+        "type": "CustomScript",
+        "typeHandlerVersion": "2.1",
+        "autoUpgradeMinorVersion": true,
+        "settings": {
+          "fileUris": [
+            "[parameters('installScriptUrl')]"
+          ]
+        },
+        "protectedSettings": {
+          "commandToExecute": "[format('DOMAIN=''{0}'' DUCKDNS_API_TOKEN=''{1}'' RELEASE_BASE_URL=''{2}'' TCP_PORT=''{3}'' RATE_LIMIT=''{4}'' bash install-relay.sh', variables('cmdDomain'), replace(parameters('duckdnsToken'), '''', ''), variables('cmdRelease'), parameters('tcpPort'), parameters('rateLimit'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Compute/virtualMachines', variables('vmName'))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "publicIP": {
+      "type": "string",
+      "metadata": {
+        "description": "The VM's public IPv4 address."
+      },
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('namePrefix'))), '2023-09-01').ipAddress]"
+    },
+    "publicUrlPattern": {
+      "type": "string",
+      "metadata": {
+        "description": "Shape of the public URLs; replace <subdomain> with the name you choose in Snap Tunnel."
+      },
+      "value": "[if(variables('httpsMode'), format('https://<subdomain>.{0}', parameters('domain')), format('http://<subdomain>.{0}.nip.io:8080', reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('namePrefix'))), '2023-09-01').ipAddress))]"
+    },
+    "pairingLink": {
+      "type": "string",
+      "metadata": {
+        "description": "Snap Tunnel pairing link (mytunnel://...): paste it into the Pairing link box. If it was not captured, the value says how to read it from the VM."
+      },
+      "value": "[if(contains(string(reference(resourceId('Microsoft.Compute/virtualMachines/extensions', variables('vmName'), 'install-relay'), '2023-09-01')), '@@PAIRLINK@@'), split(split(string(reference(resourceId('Microsoft.Compute/virtualMachines/extensions', variables('vmName'), 'install-relay'), '2023-09-01')), '@@PAIRLINK@@')[1], '@@END@@')[0], format('not captured: run  az vm run-command invoke -g <resource-group> -n {0} --command-id RunShellScript --scripts \"cat /etc/mytunnel/pairing.txt\"', variables('vmName')))]"
+    }
+  }
+}

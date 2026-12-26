@@ -1,0 +1,10 @@
+# Keep the build context small and free of secrets and local binaries.
+.git
+.github
+docs
+*.exe
+*.log
+test-report.txt
+deploy/.env
+**/.env
+dist/
